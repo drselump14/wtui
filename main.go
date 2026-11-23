@@ -187,6 +187,8 @@ type model struct {
 
 	mentionOpen bool // true while the "@name" dropdown is showing below the send box
 	mentionSel  int  // highlighted candidate in the mention dropdown
+	emojiOpen   bool // true while the ":shortcode" emoji dropdown is showing below the send box
+	emojiSel    int  // highlighted candidate in the emoji dropdown
 
 	reactOpen   bool   // true while the emoji-reaction picker ("e") is showing below the message pane
 	reactSel    int    // highlighted emoji in the reaction picker
@@ -1355,6 +1357,60 @@ func (m *model) acceptMention(c mentionCandidate) {
 	m.input.CursorEnd()
 }
 
+// refreshAutocomplete re-evaluates the compose box's dropdowns after the
+// draft changed: a complete ":shortcode:" at the end turns into its emoji
+// right away, an "@name" in progress opens the mention dropdown, and a
+// ":sho" in progress opens the emoji one. Like mentions, it only acts
+// when the cursor is at the end of the draft.
+func (m *model) refreshAutocomplete() {
+	m.mentionOpen, m.emojiOpen = false, false
+	m.mentionSel, m.emojiSel = 0, 0
+	if !textareaAtEnd(m.input) {
+		return
+	}
+	v := m.input.Value()
+	if expanded, ok := expandTrailingShortcode(v); ok {
+		m.input.SetValue(expanded)
+		m.input.CursorEnd()
+		return
+	}
+	if query, ok := activeMentionQuery(v); ok {
+		m.mentionOpen = be.Caps().Mentions && len(mentionCandidatesFor(m.openMsgs, query)) > 0
+		return
+	}
+	if query, ok := activeEmojiQuery(v); ok {
+		m.emojiOpen = len(emojiCandidatesFor(query)) > 0
+	}
+}
+
+// acceptAutocomplete inserts the highlighted entry of whichever compose
+// dropdown is open and closes it, reporting whether anything was inserted.
+func (m *model) acceptAutocomplete() bool {
+	switch {
+	case m.mentionOpen:
+		m.mentionOpen = false
+		if query, ok := activeMentionQuery(m.input.Value()); ok {
+			if cands := mentionCandidatesFor(m.openMsgs, query); len(cands) > 0 {
+				m.acceptMention(cands[m.mentionSel%len(cands)])
+				m.mentionSel = 0
+				return true
+			}
+		}
+	case m.emojiOpen:
+		m.emojiOpen = false
+		v := m.input.Value()
+		if query, ok := activeEmojiQuery(v); ok {
+			if cands := emojiCandidatesFor(query); len(cands) > 0 {
+				m.input.SetValue(v[:len(v)-len(query)-1] + cands[m.emojiSel%len(cands)].emoji)
+				m.input.CursorEnd()
+				m.emojiSel = 0
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // previewCursor switches the message pane to the chat under the list
 // cursor, deferring the load by previewDelay.
 func (m *model) previewCursor() tea.Cmd {
@@ -1729,12 +1785,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.filePathInput, cmd = m.filePathInput.Update(msg)
 		case m.composing:
 			m.input, cmd = m.input.Update(msg)
-			if query, ok := activeMentionQuery(m.input.Value()); ok && textareaAtEnd(m.input) {
-				m.mentionOpen = be.Caps().Mentions && len(mentionCandidatesFor(m.openMsgs, query)) > 0
-				m.mentionSel = 0
-			} else {
-				m.mentionOpen = false
-			}
+			m.refreshAutocomplete()
 		case m.chatSearchOpen:
 			m.search, cmd = m.search.Update(msg)
 			m.chatSearchSel = 0
@@ -1832,10 +1883,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			switch appKeys.action("compose", key) {
 			case "cancel":
-				if m.mentionOpen {
+				if m.mentionOpen || m.emojiOpen {
 					// First esc just dismisses the dropdown, leaving the
-					// draft (including the "@" typed so far) untouched.
-					m.mentionOpen = false
+					// draft (including the "@"/":" typed so far) untouched.
+					m.mentionOpen, m.emojiOpen = false, false
 					return m, nil
 				}
 				if m.draftImagePath != "" {
@@ -1867,11 +1918,22 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					return m, nil
 				}
+				if m.emojiOpen {
+					query, _ := activeEmojiQuery(m.input.Value())
+					if n := len(emojiCandidatesFor(query)); n > 0 {
+						if key == "up" {
+							m.emojiSel = (m.emojiSel - 1 + n) % n
+						} else {
+							m.emojiSel = (m.emojiSel + 1) % n
+						}
+					}
+					return m, nil
+				}
 				var cmd tea.Cmd
 				m.input, cmd = m.input.Update(msg)
 				return m, cmd
 			case "switchChat":
-				if m.mentionOpen {
+				if m.mentionOpen || m.emojiOpen {
 					return m, nil // switching chats mid-mention would strand the dropdown on the old chat's senders
 				}
 				// Switch chats without leaving the send box. The draft
@@ -1898,19 +1960,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.filePathInput.Reset()
 				return m, m.filePathInput.Focus()
 			case "newline", "acceptMention":
-				// With the @mention dropdown open, enter/tab pick the
-				// highlighted candidate; otherwise enter inserts a line
-				// break and tab does nothing.
-				if m.mentionOpen {
-					if query, ok := activeMentionQuery(m.input.Value()); ok {
-						if cands := mentionCandidatesFor(m.openMsgs, query); len(cands) > 0 {
-							m.acceptMention(cands[m.mentionSel%len(cands)])
-							m.mentionOpen = false
-							m.mentionSel = 0
-							return m, nil
-						}
-					}
-					m.mentionOpen = false
+				// With the @mention or :emoji dropdown open, enter/tab
+				// pick the highlighted candidate; otherwise enter inserts
+				// a line break and tab does nothing.
+				if m.acceptAutocomplete() {
+					return m, nil
 				}
 				if appKeys.action("compose", key) == "acceptMention" {
 					return m, nil
@@ -1920,16 +1974,8 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.input.InsertRune('\n')
 				return m, nil
 			case "send":
-				if m.mentionOpen {
-					if query, ok := activeMentionQuery(m.input.Value()); ok {
-						if cands := mentionCandidatesFor(m.openMsgs, query); len(cands) > 0 {
-							m.acceptMention(cands[m.mentionSel%len(cands)])
-							m.mentionOpen = false
-							m.mentionSel = 0
-							return m, nil
-						}
-					}
-					m.mentionOpen = false
+				if m.acceptAutocomplete() {
+					return m, nil
 				}
 				text := strings.TrimSpace(m.input.Value())
 				if m.openJID == "" || (text == "" && m.draftImagePath == "") {
@@ -1958,12 +2004,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			default:
 				var cmd tea.Cmd
 				m.input, cmd = m.input.Update(msg)
-				if query, ok := activeMentionQuery(m.input.Value()); ok && textareaAtEnd(m.input) {
-					m.mentionOpen = be.Caps().Mentions && len(mentionCandidatesFor(m.openMsgs, query)) > 0
-					m.mentionSel = 0
-				} else {
-					m.mentionOpen = false
-				}
+				m.refreshAutocomplete()
 				return m, cmd
 			}
 		}
@@ -2472,6 +2513,7 @@ func renderHelp(width, height int) string {
 		{"ctrl+v", "paste a clipboard image (while composing)"},
 		{"ctrl+t", "attach a file from this pc: ranger/lf/vifm/nnn if found, else type a path (while composing); a .webp sends as a sticker"},
 		{"@", "mention a sender in this chat (tab/enter picks, ↑/↓ moves)"},
+		{":", "insert an emoji by shortcode, e.g. :thumbsup: (tab/enter picks, ↑/↓ moves)"},
 		{"A", "mark all of this chat's messages as read"},
 		{"M", "mark all muted chats' unread messages as read"},
 		{"r", "reply to selected message"},
@@ -2788,6 +2830,9 @@ func (m model) sendBoxView() string {
 	case m.composing && m.mentionOpen:
 		query, _ := activeMentionQuery(m.input.Value())
 		replyLine = renderMentionRow(mentionCandidatesFor(m.openMsgs, query), m.mentionSel) + "\n"
+	case m.composing && m.emojiOpen:
+		query, _ := activeEmojiQuery(m.input.Value())
+		replyLine = renderEmojiRow(emojiCandidatesFor(query), m.emojiSel, m.msgPaneWidth()) + "\n"
 	case m.msgSearching:
 		m.search.SetWidth(m.msgPaneWidth() - len(m.search.Prompt) - 1)
 		replyLine = m.search.View() + "\n"
@@ -2911,6 +2956,25 @@ func renderMentionRow(cands []mentionCandidate, sel int) string {
 		parts[i] = style.Render(c.name)
 	}
 	return label + " " + strings.Join(parts, "  ")
+}
+
+// renderEmojiRow renders the ":shortcode" autocomplete dropdown as one row
+// above the send box, the highlighted candidate inverted. Candidates that
+// would overflow width are dropped rather than wrapping the row.
+func renderEmojiRow(cands []emojiCandidate, sel, width int) string {
+	row := lipgloss.NewStyle().Foreground(rcYellow).Render(": emoji:")
+	for i, c := range cands {
+		style := lipgloss.NewStyle().Foreground(rcFg)
+		if i == sel%len(cands) {
+			style = lipgloss.NewStyle().Foreground(rcBg).Background(rcYellow).Bold(true)
+		}
+		part := "  " + style.Render(c.emoji+" "+c.code)
+		if lipgloss.Width(row+part) > width && i > sel%len(cands) {
+			break
+		}
+		row += part
+	}
+	return row
 }
 
 // listBottomLine renders the chat list's bottom row: a dim hint pointing at

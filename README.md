@@ -40,6 +40,13 @@ go build -o wtui .
 | `h`, `←`, `esc`       | back to the chat list             |
 | `q`, `ctrl+c`         | quit                              |
 
+While composing, type `:` plus two or more letters (e.g. `:thu`) for an
+emoji dropdown: `tab`/`enter` inserts, `↑`/`↓` moves, `esc` dismisses.
+Matching is fuzzy, so it also finds emoji by meaning (`:happy`, `:haha`,
+`:love`, `:idk`), by abbreviation (`:thmup`) and through typos (`:fier`,
+`:cofee`). Typing a full shortcode with its closing colon (`:thumbsup:`)
+replaces it with 👍 right away.
+
 Selecting an image or sticker message auto-loads and shows it inline,
 right below its marker line.
 
