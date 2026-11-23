@@ -2,7 +2,7 @@
 
 A terminal UI for browsing your own WhatsApp chats, built on top of
 [wacli](https://wacli.sh). Chat list on the left, messages on the right,
-with images and stickers rendered inline (and full-size, in a split pane)
+with images and stickers rendered inline (and full-size, in a kitty overlay)
 if you're using [kitty](https://sw.kovidgoyal.net/kitty/).
 
 ## Requirements
@@ -12,7 +12,7 @@ if you're using [kitty](https://sw.kovidgoyal.net/kitty/).
   session store up to date.
 - Go 1.27+ to build.
 - kitty terminal (optional) for inline image/sticker previews and the
-  `o` full-size split-pane viewer. Falls back to opening media with your
+  `o` full-size overlay viewer. Falls back to opening media with your
   OS's default viewer otherwise.
 
 ## Build
@@ -36,7 +36,7 @@ go build -o wtui .
 | `ctrl+d` / `ctrl+u`   | half-page scroll (message pane)  |
 | `tab`                 | switch focus between panes       |
 | `enter`, `l`, `→`     | open the selected chat (marks it read) |
-| `o`                   | open the selected image/sticker full-size, in a new kitty split pane |
+| `o`                   | open the selected image/sticker full-size, in a kitty overlay over wtui (q closes) |
 | `h`, `←`, `esc`       | back to the chat list             |
 | `q`, `ctrl+c`         | quit                              |
 

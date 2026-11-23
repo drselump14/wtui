@@ -857,8 +857,8 @@ type enlargeResultMsg struct{ err error }
 
 // enlargeImage downloads the message's full-resolution media (reusing the
 // on-disk cache wacli already keeps, so this is cheap even if the small
-// inline preview already fetched it) and opens it in a new split pane
-// alongside wtui, rather than overlaying wtui's own pane or opening a
+// inline preview already fetched it) and opens it in a kitty overlay that
+// covers wtui's own pane, rather than splitting the pane or opening a
 // separate window.
 func enlargeImage(jid, msgID string) tea.Cmd {
 	return func() tea.Msg {
@@ -870,10 +870,10 @@ func enlargeImage(jid, msgID string) tea.Cmd {
 	}
 }
 
-// openImageSplit asks kitty's remote-control protocol to open a new
-// horizontally-split window pane running icat and switching focus to it
-// immediately, leaving wtui's own pane running (but unfocused) behind it.
-// The pane stays open (showing the image) until the user presses q.
+// openImageSplit asks kitty's remote-control protocol to open an overlay
+// window on top of wtui's pane running icat, leaving wtui running
+// underneath. The overlay stays open (showing the image) until the user
+// presses q, which returns to wtui in the same pane.
 func openImageSplit(path string) error {
 	if !kittySupported() {
 		return exec.Command("open", path).Start()
@@ -881,7 +881,7 @@ func openImageSplit(path string) error {
 	// icat draws the image and exits; the image stays on screen while the
 	// shell waits for q (or Q) to close the pane. Other keys are ignored.
 	return exec.Command("kitty", "@", "launch",
-		"--type=window", "--location=hsplit", "--title=image",
+		"--type=overlay", "--title=image",
 		"bash", "-c", `kitty +kitten icat "$1" && printf '\n  q: close' && `+
 			`while IFS= read -rsn1 k; do [[ $k == [qQ] ]] && break; done`,
 		"bash", path).Run()
@@ -896,7 +896,7 @@ func isPlayable(msg Message) bool {
 type videoResultMsg struct{ err error }
 
 // openSelected is the universal "o" action for the selected message:
-// images and stickers open in a kitty split, videos play in a kitty split,
+// images and stickers open in a kitty overlay, videos play in one too,
 // other media (documents, audio, …) open in their default macOS app, and
 // a text message with a link opens the first link in the browser.
 func (m model) openSelected() (tea.Model, tea.Cmd) {
@@ -918,7 +918,7 @@ func (m model) openSelected() (tea.Model, tea.Cmd) {
 	}
 	if u := firstURL(sel.DisplayText); u != "" {
 		if isYouTube(u) && canStreamVideo() {
-			// mpv streams it (via yt-dlp) in a kitty split, like a video
+			// mpv streams it (via yt-dlp) in a kitty overlay, like a video
 			// message; its OSD shows buffering progress.
 			return m, func() tea.Msg { return enlargeResultMsg{err: openVideo(u)} }
 		}
@@ -1023,7 +1023,7 @@ func videoTick() tea.Cmd {
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 // playVideo downloads the message's media (wacli caches it on disk) and
-// then plays it, in a kitty split pane when possible.
+// then plays it, in a kitty overlay when possible.
 func playVideo(jid, msgID string) tea.Cmd {
 	return func() tea.Msg {
 		path, err := be.DownloadMedia(jid, msgID)
@@ -1034,7 +1034,7 @@ func playVideo(jid, msgID string) tea.Cmd {
 	}
 }
 
-// openVideo plays path in a new kitty split pane (like the image viewer),
+// openVideo plays path in a kitty overlay over wtui's pane (like the image viewer),
 // rendering frames with mpv's kitty graphics output. The pane prints a
 // "starting player" line until mpv draws its first frame, and mpv's OSD
 // shows a buffering percentage whenever playback stalls on the cache.
@@ -1043,7 +1043,7 @@ func openVideo(path string) error {
 	mpv, mpvErr := exec.LookPath("mpv")
 	if kittySupported() && mpvErr == nil {
 		return exec.Command("kitty", "@", "launch",
-			"--type=window", "--location=hsplit", "--title=video",
+			"--type=overlay", "--title=video",
 			"sh", "-c", `printf '\n  ▶ starting player…\n'; exec "$@"`, "sh",
 			mpv, "--vo=kitty", "--really-quiet",
 			"--osd-level=3",
@@ -1105,7 +1105,7 @@ func isStickerPath(path string) bool {
 }
 
 // isPreviewable reports whether msg is a live (not revoked/deleted) image
-// or sticker — the kinds of media the kitty split-pane "o" viewer knows
+// or sticker — the kinds of media the kitty overlay "o" viewer knows
 // how to render directly, without handing off to mpv.
 func isPreviewable(msg Message) bool {
 	if msg.Revoked || msg.DeletedForMe {
