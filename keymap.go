@@ -87,12 +87,11 @@ var defaultBindings = []binding{
 	{"compose", "openEditor", []string{"ctrl+g"}},
 	{"compose", "pasteImage", []string{"ctrl+v"}},
 	{"compose", "attachFile", []string{"ctrl+t"}},
-	// enter is a plain new line (and confirms IME conversions without
-	// sending); shift+enter sends. alt+enter sends too, for terminals
-	// (e.g. a kitty.conf "map shift+enter send_text all \e\r") that turn
-	// shift+enter into alt+enter before wtui sees it.
-	{"compose", "send", []string{"shift+enter", "alt+enter"}},
-	{"compose", "newline", []string{"enter", "ctrl+j"}},
+	// enter sends; shift+enter adds a plain new line. alt+enter is also a
+	// new line, for terminals (e.g. a kitty.conf "map shift+enter send_text
+	// all \e\r") that turn shift+enter into alt+enter before wtui sees it.
+	{"compose", "send", []string{"enter"}},
+	{"compose", "newline", []string{"shift+enter", "alt+enter", "ctrl+j"}},
 	{"compose", "acceptMention", []string{"tab"}},
 
 	{"search", "close", []string{"esc", "ctrl+g", "ctrl+/", "ctrl+_"}},

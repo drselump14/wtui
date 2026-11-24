@@ -253,7 +253,7 @@ type model struct {
 
 func initialModel() model {
 	ti := textarea.New()
-	ti.Placeholder = "message…  (shift+enter: send)"
+	ti.Placeholder = "message…  (enter: send)"
 	ti.CharLimit = 4096
 	ti.ShowLineNumbers = false
 	ti.SetHeight(composeRows)
@@ -2509,7 +2509,7 @@ func renderHelp(width, height int) string {
 		{"gg / G", "jump to first / last"},
 		{"ctrl+d / ctrl+u", "half page down / up"},
 		{"ctrl+n / ctrl+p", "next / previous chat (also while composing)"},
-		{"i", "compose a message (shift+enter sends, enter adds a new line)"},
+		{"i", "compose a message (enter sends, shift+enter adds a new line)"},
 		{"ctrl+v", "paste a clipboard image (while composing)"},
 		{"ctrl+t", "attach a file from this pc: ranger/lf/vifm/nnn if found, else type a path (while composing); a .webp sends as a sticker"},
 		{"@", "mention a sender in this chat (tab/enter picks, ↑/↓ moves)"},
@@ -2717,7 +2717,7 @@ func (m model) viewContent() string {
 
 	footer := "?: help  q: quit"
 	if m.composing {
-		footer = "shift+enter: send  enter: new line  ctrl+g: edit in $EDITOR  ctrl+v: paste image  esc: cancel"
+		footer = "enter: send  shift+enter: new line  ctrl+g: edit in $EDITOR  ctrl+v: paste image  esc: cancel"
 	} else if m.msgSearching {
 		footer = m.matchStatus() + "^n/^p: next/prev match  enter: done  esc: cancel"
 	} else if m.msgQuery != "" {
