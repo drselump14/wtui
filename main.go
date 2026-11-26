@@ -2828,8 +2828,8 @@ func (m model) viewContent() string {
 			footer = lipgloss.NewStyle().Foreground(rcRed).Render("image preview error: " + e.err)
 		}
 	}
-	// WeeChat-style hotlist, left-aligned on the footer row ahead of the
-	// key hints: the sidebar badges it normally comes from are invisible
+	// WeeChat-style hotlist, left-aligned on the footer row (key hints
+	// are right-aligned): the sidebar badges it normally comes from are invisible
 	// while the sidebar is hidden, so this stays up regardless of
 	// m.showSidebar. Mentioned chats render in their own red "[H: ...]"
 	// bracket, same as WeeChat's highlight-priority hotlist group;
@@ -2864,7 +2864,8 @@ func (m model) viewContent() string {
 		footerW = max(m.width-lipgloss.Width(unreadBadge)-2, 0)
 	}
 	footer = ansi.Truncate(footer, footerW, "…")
-	footerLine := lipgloss.NewStyle().Foreground(rcDim).Width(footerW).Render(footer)
+	// Key hints sit at the bottom right, leaving the left for the hotlist.
+	footerLine := lipgloss.NewStyle().Foreground(rcDim).Width(footerW).Align(lipgloss.Right).Render(footer)
 	if unreadBadge != "" {
 		footerLine = lipgloss.JoinHorizontal(lipgloss.Top, unreadBadge+"  ", footerLine)
 	}
