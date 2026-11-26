@@ -70,6 +70,8 @@ var defaultBindings = []binding{
 	{"browse", "nextMatch", []string{"n"}},
 	{"browse", "prevMatch", []string{"p", "N"}},
 	{"browse", "clearFilter", []string{"h", "left", "esc"}},
+	{"browse", "toggleSidebar", []string{"alt+b"}},
+	{"browse", "nextUnread", []string{"alt+a"}},
 	{"browse", "help", []string{"?"}},
 
 	{"reactors", "prevTab", []string{"h", "left"}},

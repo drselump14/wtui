@@ -135,19 +135,20 @@ type imgEntry struct {
 }
 
 type model struct {
-	chats     []Chat
-	cursor    int  // selected row in chat list
-	focusList bool // true: keys move chat selection; false: keys scroll messages
-	openJID   string
-	openMsgs  []Message
-	viewport  viewport.Model
-	width     int
-	height    int
-	err       string
-	notice    string // non-error info popup (e.g. "copied message id: …"); same dismiss gesture as err, styled differently
-	ready     bool
-	lastKey   string // tracks "g" for the "gg" (goto top) motion
-	showHelp  bool   // true while the full-screen "?" keybinding help is shown
+	chats       []Chat
+	cursor      int  // selected row in chat list
+	focusList   bool // true: keys move chat selection; false: keys scroll messages
+	showSidebar bool // false: chat list pane is hidden, message pane takes the full width
+	openJID     string
+	openMsgs    []Message
+	viewport    viewport.Model
+	width       int
+	height      int
+	err         string
+	notice      string // non-error info popup (e.g. "copied message id: …"); same dismiss gesture as err, styled differently
+	ready       bool
+	lastKey     string // tracks "g" for the "gg" (goto top) motion
+	showHelp    bool   // true while the full-screen "?" keybinding help is shown
 
 	selectedMsg  int   // index into openMsgs the user has selected; -1 = none yet
 	msgLineStart []int // msgLineStart[i] = first content line of openMsgs[i]; len = len(openMsgs)+1
@@ -291,6 +292,7 @@ func initialModel() model {
 
 	return model{
 		focusList:      false,
+		showSidebar:    false,
 		ready:          false,
 		selectedMsg:    -1,
 		imgCache:       map[string]*imgEntry{},
@@ -301,6 +303,42 @@ func initialModel() model {
 		mentionedChats: map[string]bool{},
 		lastUnreadSeen: map[string]int{},
 	}
+}
+
+// unreadChatCount returns how many chats have at least one unread message,
+// for the footer badge shown regardless of whether the sidebar is visible.
+func unreadChatCount(chats []Chat) int {
+	n := 0
+	for _, c := range chats {
+		if c.UnreadCount > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// hotlist builds a WeeChat-style unread summary: each unread chat as
+// "name", with "(count)" appended once more than one message is unread.
+// Mentioned chats are returned separately so the footer can group them in
+// their own "[H: ...]" bracket, matching WeeChat's highlight-priority
+// hotlist group.
+func hotlist(chats []Chat, mentionedChats map[string]bool) (plain, highlighted string) {
+	var plainParts, highlightParts []string
+	for _, c := range chats {
+		if c.UnreadCount == 0 {
+			continue
+		}
+		entry := c.Name
+		if c.UnreadCount > 1 {
+			entry += fmt.Sprintf("(%d)", c.UnreadCount)
+		}
+		if mentionedChats[c.JID] {
+			highlightParts = append(highlightParts, entry)
+		} else {
+			plainParts = append(plainParts, entry)
+		}
+	}
+	return strings.Join(plainParts, ", "), strings.Join(highlightParts, ", ")
 }
 
 // visibleChats returns the chats shown in the sidebar list, currently
@@ -1157,9 +1195,13 @@ func (m model) loadSelectedImage() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// msgPaneWidth is the message pane's content width.
+// msgPaneWidth is the message pane's content width: the full screen minus
+// its own border, and minus the list pane (plus its border) when shown.
 func (m model) msgPaneWidth() int {
-	w := m.width - listWidth - 4
+	w := m.width - 2
+	if m.showSidebar {
+		w -= listWidth + 2
+	}
 	if w < 10 {
 		w = 10
 	}
@@ -1459,6 +1501,35 @@ func (m model) stepChat(next bool) (tea.Model, tea.Cmd) {
 	}
 	cmds = append(cmds, loadMessages(c.JID, m.mentionNames))
 	return m, tea.Batch(cmds...)
+}
+
+// stepUnreadChat jumps to the next chat with unread messages, searching
+// forward cyclically from just after the cursor so it wraps past the end
+// of the list back to the top.
+func (m model) stepUnreadChat() (tea.Model, tea.Cmd) {
+	vis := m.visibleChats()
+	if len(vis) == 0 {
+		return m, nil
+	}
+	for i := 1; i <= len(vis); i++ {
+		idx := (m.cursor + i) % len(vis)
+		if vis[idx].UnreadCount == 0 {
+			continue
+		}
+		c := vis[idx]
+		m.cursor = idx
+		m.focusList = false
+		cmds := []tea.Cmd{markChatReadCmd(c.JID)}
+		if c.JID != m.openJID {
+			m.switchChat(c)
+			m.replyToID = ""
+			m.replyPreview = ""
+		}
+		cmds = append(cmds, loadMessages(c.JID, m.mentionNames))
+		return m, tea.Batch(cmds...)
+	}
+	m.notice = "no unread chats"
+	return m, nil
 }
 
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -2493,6 +2564,14 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.search.Reset()
 			}
 			return m, nil
+		case "toggleSidebar":
+			m.showSidebar = !m.showSidebar
+			m.focusList = false
+			m.rebuildContent()
+			m.input.SetWidth(max(m.msgPaneWidth()-composePromptW, 10))
+			return m, m.loadSelectedImage()
+		case "nextUnread":
+			return m.stepUnreadChat()
 		case "help":
 			m.showHelp = true
 			return m, nil
@@ -2509,6 +2588,8 @@ func renderHelp(width, height int) string {
 		{"gg / G", "jump to first / last"},
 		{"ctrl+d / ctrl+u", "half page down / up"},
 		{"ctrl+n / ctrl+p", "next / previous chat (also while composing)"},
+		{"alt+b", "show/hide the chat list sidebar"},
+		{"alt+a", "jump to next unread chat"},
 		{"i", "compose a message (enter sends, shift+enter adds a new line)"},
 		{"ctrl+v", "paste a clipboard image (while composing)"},
 		{"ctrl+t", "attach a file from this pc: ranger/lf/vifm/nnn if found, else type a path (while composing); a .webp sends as a sticker"},
@@ -2696,8 +2777,6 @@ func (m model) viewContent() string {
 		return renderChatSearch(matches, m.chatSearchSel, m.search.View(), boxW, m.width, m.height)
 	}
 
-	listPane := renderChatList(m.visibleChats(), m.cursor, m.openJID, m.focusList, listWidth, m.height-4, m.listBottomLine(), m.mentionedChats)
-
 	msgPane := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(borderColor(!m.focusList)).
@@ -2707,7 +2786,11 @@ func (m model) viewContent() string {
 		Height(m.height - 4 + 2).
 		Render(m.headerFor(m.openJID) + "\n" + m.titleDivider() + "\n" + m.viewport.View() + "\n" + m.sendBoxView())
 
-	body := lipgloss.JoinHorizontal(lipgloss.Top, listPane, msgPane)
+	body := msgPane
+	if m.showSidebar {
+		listPane := renderChatList(m.visibleChats(), m.cursor, m.openJID, m.focusList, listWidth, m.height-4, m.listBottomLine(), m.mentionedChats)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, listPane, msgPane)
+	}
 
 	// Background-task section: one row, always reserved so the layout
 	// never shifts when a send/reaction starts or finishes; blank when
@@ -2734,12 +2817,54 @@ func (m model) viewContent() string {
 			footer = lipgloss.NewStyle().Foreground(rcRed).Render("image preview error: " + e.err)
 		}
 	}
+	// WeeChat-style hotlist, right-aligned on the footer row: the sidebar
+	// badges it normally comes from are invisible while the sidebar is
+	// hidden, so this stays up regardless of m.showSidebar. Mentioned
+	// chats render in their own red "[H: ...]" bracket, same as WeeChat's
+	// highlight-priority hotlist group; everything else is plain yellow.
+	plainHot, highlightHot := hotlist(m.chats, m.mentionedChats)
+	var badgeParts []string
+	if plainHot != "" {
+		badgeParts = append(badgeParts, lipgloss.NewStyle().Foreground(rcYellow).Render(plainHot))
+	}
+	if highlightHot != "" {
+		badgeParts = append(badgeParts, lipgloss.NewStyle().Foreground(rcRed).Render("[H: "+highlightHot+"]"))
+	}
+	unreadBadge := strings.Join(badgeParts, "  ")
+	if lipgloss.Width(unreadBadge)+2 > m.width {
+		// Too narrow for the full hotlist: fall back to a bare count, and
+		// drop the badge entirely if even that doesn't fit.
+		if n := unreadChatCount(m.chats); n > 0 {
+			word := "chat"
+			if n != 1 {
+				word = "chats"
+			}
+			unreadBadge = lipgloss.NewStyle().Foreground(rcYellow).Render(fmt.Sprintf("%d unread %s", n, word))
+		}
+		if lipgloss.Width(unreadBadge)+2 > m.width {
+			unreadBadge = ""
+		}
+	}
 	// One row only: a wrapped footer would push the layout (and the inline
 	// image's absolute position) down a line.
-	footer = ansi.Truncate(footer, m.width, "…")
-	footerStyle := lipgloss.NewStyle().Foreground(rcDim).Width(m.width)
+	footerW := m.width
+	if unreadBadge != "" {
+		footerW = max(m.width-lipgloss.Width(unreadBadge)-2, 0)
+	}
+	footer = ansi.Truncate(footer, footerW, "…")
+	footerStyle := lipgloss.NewStyle().Foreground(rcDim).Width(footerW)
+	footerLine := footerStyle.Render(footer)
+	if unreadBadge != "" {
+		badgeW := m.width - footerW
+		pad := badgeW - lipgloss.Width(unreadBadge)
+		if pad < 0 {
+			pad = 0
+		}
+		badge := strings.Repeat(" ", pad) + unreadBadge
+		footerLine = lipgloss.JoinHorizontal(lipgloss.Top, footerLine, badge)
+	}
 
-	screen := body + "\n" + taskLine + "\n" + footerStyle.Render(footer)
+	screen := body + "\n" + taskLine + "\n" + footerLine
 	if m.err != "" {
 		screen = overlayCenter(screen, m.renderPopup(m.err, "error", rcRed), m.width, m.height)
 	} else if m.notice != "" {
