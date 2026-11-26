@@ -86,6 +86,7 @@ var defaultBindings = []binding{
 	{"compose", "cancel", []string{"esc"}},
 	{"compose", "vertical", []string{"up", "down"}},
 	{"compose", "switchChat", []string{"ctrl+n", "ctrl+p"}},
+	{"compose", "nextUnread", []string{"alt+a"}},
 	{"compose", "openEditor", []string{"ctrl+g"}},
 	{"compose", "pasteImage", []string{"ctrl+v"}},
 	{"compose", "attachFile", []string{"ctrl+t"}},

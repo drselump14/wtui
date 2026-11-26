@@ -305,12 +305,13 @@ func initialModel() model {
 	}
 }
 
-// unreadChatCount returns how many chats have at least one unread message,
-// for the footer badge shown regardless of whether the sidebar is visible.
+// unreadChatCount returns how many unmuted chats have at least one unread
+// message, for the footer badge shown regardless of whether the sidebar is
+// visible.
 func unreadChatCount(chats []Chat) int {
 	n := 0
 	for _, c := range chats {
-		if c.UnreadCount > 0 {
+		if c.UnreadCount > 0 && !c.Muted() {
 			n++
 		}
 	}
@@ -321,11 +322,11 @@ func unreadChatCount(chats []Chat) int {
 // "name", with "(count)" appended once more than one message is unread.
 // Mentioned chats are returned separately so the footer can group them in
 // their own "[H: ...]" bracket, matching WeeChat's highlight-priority
-// hotlist group.
+// hotlist group. Muted chats are left out entirely.
 func hotlist(chats []Chat, mentionedChats map[string]bool) (plain, highlighted string) {
 	var plainParts, highlightParts []string
 	for _, c := range chats {
-		if c.UnreadCount == 0 {
+		if c.UnreadCount == 0 || c.Muted() {
 			continue
 		}
 		entry := c.Name
@@ -765,7 +766,7 @@ type filePicker struct {
 // ctrl+t. Each is a common terminal file manager that supports writing
 // its selection to a file instead of just opening it.
 var filePickers = []filePicker{
-	{"ranger", func(out string) *exec.Cmd { return exec.Command("ranger", "--choosefile="+out) }},
+	{"yazi", func(out string) *exec.Cmd { return exec.Command("yazi", "--chooser-file="+out) }},
 	{"lf", func(out string) *exec.Cmd { return exec.Command("lf", "-selection-path", out) }},
 	{"vifm", func(out string) *exec.Cmd { return exec.Command("vifm", "--choose-files", out) }},
 	{"nnn", func(out string) *exec.Cmd { return exec.Command("nnn", "-p", out) }},
@@ -798,7 +799,7 @@ func pickFileCmd(picker filePicker) tea.Cmd {
 	}
 	out := f.Name()
 	f.Close()
-	os.Remove(out) // some pickers (ranger) refuse to write over an existing file
+	os.Remove(out) // some pickers (yazi) refuse to write over an existing file
 
 	return tea.ExecProcess(picker.cmd(out), func(err error) tea.Msg {
 		defer os.Remove(out)
@@ -1074,16 +1075,19 @@ func playVideo(jid, msgID string) tea.Cmd {
 	}
 }
 
-// openVideo plays path in a kitty overlay over wtui's pane (like the image viewer),
-// rendering frames with mpv's kitty graphics output. The pane prints a
-// "starting player" line until mpv draws its first frame, and mpv's OSD
-// shows a buffering percentage whenever playback stalls on the cache.
-// Outside kitty it falls back to a regular mpv window or the OS default.
+// openVideo plays path in its own kitty OS window (unlike the image
+// viewer's overlay, this one is WM-managed — movable, resizable, not
+// pinned on top — since playback runs much longer than a quick image
+// peek), rendering frames with mpv's kitty graphics output. The pane
+// prints a "starting player" line until mpv draws its first frame, and
+// mpv's OSD shows a buffering percentage whenever playback stalls on the
+// cache. Outside kitty it falls back to a regular mpv window or the OS
+// default.
 func openVideo(path string) error {
 	mpv, mpvErr := exec.LookPath("mpv")
 	if kittySupported() && mpvErr == nil {
 		return exec.Command("kitty", "@", "launch",
-			"--type=overlay", "--title=video",
+			"--type=os-window", "--title=video",
 			"sh", "-c", `printf '\n  ▶ starting player…\n'; exec "$@"`, "sh",
 			mpv, "--vo=kitty", "--really-quiet",
 			"--osd-level=3",
@@ -2011,6 +2015,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				// text and any staged image carry over; the reply
 				// context belongs to the old chat, so it is dropped.
 				return m.stepChat(key == "ctrl+n")
+			case "nextUnread":
+				if m.mentionOpen || m.emojiOpen {
+					return m, nil // same reason as switchChat above
+				}
+				// Jump to the next unread chat without leaving the send
+				// box; the draft carries over like ctrl+n/ctrl+p.
+				return m.stepUnreadChat()
 			case "openEditor":
 				return m, openEditorCmd(m.input.Value())
 			case "pasteImage":
@@ -2025,7 +2036,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if picker := findFilePicker(); picker != nil {
 					return m, pickFileCmd(*picker)
 				}
-				// No ranger/lf/vifm/nnn on PATH: fall back to typing the
+				// No yazi/lf/vifm/nnn on PATH: fall back to typing the
 				// path by hand, with tab-completion.
 				m.attachingFile = true
 				m.filePathInput.Reset()
@@ -2589,10 +2600,10 @@ func renderHelp(width, height int) string {
 		{"ctrl+d / ctrl+u", "half page down / up"},
 		{"ctrl+n / ctrl+p", "next / previous chat (also while composing)"},
 		{"alt+b", "show/hide the chat list sidebar"},
-		{"alt+a", "jump to next unread chat"},
+		{"alt+a", "jump to next unread chat (also while composing)"},
 		{"i", "compose a message (enter sends, shift+enter adds a new line)"},
 		{"ctrl+v", "paste a clipboard image (while composing)"},
-		{"ctrl+t", "attach a file from this pc: ranger/lf/vifm/nnn if found, else type a path (while composing); a .webp sends as a sticker"},
+		{"ctrl+t", "attach a file from this pc: yazi/lf/vifm/nnn if found, else type a path (while composing); a .webp sends as a sticker"},
 		{"@", "mention a sender in this chat (tab/enter picks, ↑/↓ moves)"},
 		{":", "insert an emoji by shortcode, e.g. :thumbsup: (tab/enter picks, ↑/↓ moves)"},
 		{"A", "mark all of this chat's messages as read"},
@@ -2817,11 +2828,12 @@ func (m model) viewContent() string {
 			footer = lipgloss.NewStyle().Foreground(rcRed).Render("image preview error: " + e.err)
 		}
 	}
-	// WeeChat-style hotlist, right-aligned on the footer row: the sidebar
-	// badges it normally comes from are invisible while the sidebar is
-	// hidden, so this stays up regardless of m.showSidebar. Mentioned
-	// chats render in their own red "[H: ...]" bracket, same as WeeChat's
-	// highlight-priority hotlist group; everything else is plain yellow.
+	// WeeChat-style hotlist, left-aligned on the footer row ahead of the
+	// key hints: the sidebar badges it normally comes from are invisible
+	// while the sidebar is hidden, so this stays up regardless of
+	// m.showSidebar. Mentioned chats render in their own red "[H: ...]"
+	// bracket, same as WeeChat's highlight-priority hotlist group;
+	// everything else is plain yellow. Muted chats are excluded.
 	plainHot, highlightHot := hotlist(m.chats, m.mentionedChats)
 	var badgeParts []string
 	if plainHot != "" {
@@ -2852,16 +2864,9 @@ func (m model) viewContent() string {
 		footerW = max(m.width-lipgloss.Width(unreadBadge)-2, 0)
 	}
 	footer = ansi.Truncate(footer, footerW, "…")
-	footerStyle := lipgloss.NewStyle().Foreground(rcDim).Width(footerW)
-	footerLine := footerStyle.Render(footer)
+	footerLine := lipgloss.NewStyle().Foreground(rcDim).Width(footerW).Render(footer)
 	if unreadBadge != "" {
-		badgeW := m.width - footerW
-		pad := badgeW - lipgloss.Width(unreadBadge)
-		if pad < 0 {
-			pad = 0
-		}
-		badge := strings.Repeat(" ", pad) + unreadBadge
-		footerLine = lipgloss.JoinHorizontal(lipgloss.Top, footerLine, badge)
+		footerLine = lipgloss.JoinHorizontal(lipgloss.Top, unreadBadge+"  ", footerLine)
 	}
 
 	screen := body + "\n" + taskLine + "\n" + footerLine
