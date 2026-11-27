@@ -271,6 +271,10 @@ type model struct {
 	// isn't re-fetched and rescanned on every refresh tick.
 	mentionedChats map[string]bool
 	lastUnreadSeen map[string]int
+	// readUnread holds, per chat, the unread count it had when last
+	// opened here, so alt+a skips a chat we've already read even before
+	// the backend's count catches up (or on backends that can't mark read).
+	readUnread map[string]int
 
 	// lastImgEsc is the kitty image escape output last sent via tea.Raw
 	// (see imageEscapes), so it's only re-sent when it changes.
@@ -329,6 +333,7 @@ func initialModel() model {
 		filePathInput:  filePathInput,
 		mentionedChats: map[string]bool{},
 		lastUnreadSeen: map[string]int{},
+		readUnread:     map[string]int{},
 	}
 }
 
@@ -1544,6 +1549,9 @@ func (m *model) switchChat(c Chat) {
 	m.backfilling = false
 	m.unread = map[string]bool{}
 	m.openUnread = c.UnreadCount
+	if m.readUnread != nil {
+		m.readUnread[c.JID] = c.UnreadCount
+	}
 	m.selectedMsg = -1
 	m.viewport.SetContent("loading…")
 }
@@ -1574,6 +1582,16 @@ func (m model) stepChat(next bool) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
+// jumpableUnread reports whether alt+a should stop at c: it has unread
+// messages, isn't muted (matching the hotlist), isn't the chat already
+// open, and hasn't been read here since its count last went up.
+func (m model) jumpableUnread(c Chat) bool {
+	if c.UnreadCount == 0 || c.Muted() || c.JID == m.openJID {
+		return false
+	}
+	return c.UnreadCount > m.readUnread[c.JID]
+}
+
 // stepUnreadChat jumps to the next chat with unread messages, searching
 // forward cyclically from just after the cursor so it wraps past the end
 // of the list back to the top.
@@ -1584,7 +1602,7 @@ func (m model) stepUnreadChat() (tea.Model, tea.Cmd) {
 	}
 	for i := 1; i <= len(vis); i++ {
 		idx := (m.cursor + i) % len(vis)
-		if vis[idx].UnreadCount == 0 {
+		if !m.jumpableUnread(vis[idx]) {
 			continue
 		}
 		c := vis[idx]
@@ -1664,6 +1682,17 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// and drop the mention flag for chats that are no longer unread.
 		toCheck := map[string]int{}
 		for _, c := range m.chats {
+			// Track what we've read: the open chat is being viewed, so its
+			// whole count counts as read; a count that dropped below what we
+			// recorded means the backend caught up, so forget the record.
+			if c.JID == m.openJID {
+				if m.readUnread == nil {
+					m.readUnread = map[string]int{}
+				}
+				m.readUnread[c.JID] = c.UnreadCount
+			} else if c.UnreadCount < m.readUnread[c.JID] {
+				delete(m.readUnread, c.JID)
+			}
 			if c.UnreadCount == 0 {
 				delete(m.mentionedChats, c.JID)
 				delete(m.lastUnreadSeen, c.JID)
