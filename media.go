@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
 	"image"
 	_ "image/jpeg"
@@ -11,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "golang.org/x/image/webp" // WhatsApp stickers are WebP
 )
@@ -20,8 +23,8 @@ import (
 // full-resolution JPEGs as lossless PNG made both the encode and the
 // base64 transfer through the pty painfully slow.
 const (
-	previewMaxW = 720
-	previewMaxH = 450
+	previewMaxW = 480
+	previewMaxH = 300
 )
 
 type mediaDownloadResult struct {
@@ -30,7 +33,10 @@ type mediaDownloadResult struct {
 
 func (wacliBackend) DownloadMedia(chatJID, msgID string) (string, error) {
 	var env envelope[mediaDownloadResult]
-	if err := runWacli(&env, "media", "download", "--chat", chatJID, "--id", msgID); err != nil {
+	// --retry-on-phone: if WhatsApp's server has already dropped the media
+	// (HTTP 403/404/410, e.g. an old message, or one whose cached original
+	// pruneWacliMedia deleted), ask the phone to re-upload it.
+	if err := runWacli(&env, "media", "download", "--chat", chatJID, "--id", msgID, "--retry-on-phone"); err != nil {
 		return "", err
 	}
 	if !env.Success {
@@ -39,7 +45,72 @@ func (wacliBackend) DownloadMedia(chatJID, msgID string) (string, error) {
 	if env.Data.Path == "" {
 		return "", fmt.Errorf("media download: empty path in response")
 	}
+	touchFile(env.Data.Path)
 	return env.Data.Path, nil
+}
+
+// touchFile sets path's mtime to now, marking it as recently used so the
+// age-based pruning (pruneWacliMedia, pruneThumbCache) keeps it.
+func touchFile(path string) {
+	now := time.Now()
+	os.Chtimes(path, now, now)
+}
+
+// mediaMaxAge is how long a downloaded WhatsApp original can go unused
+// (not opened or previewed in wtui; see touchFile) before pruneWacliMedia
+// deletes it. Deleting is recoverable: wacli re-downloads a missing file,
+// falling back to asking the phone (--retry-on-phone) once WhatsApp's
+// server has expired it.
+const mediaMaxAge = 90 * 24 * time.Hour
+
+// wacliMediaDirs returns every wacli account's media store directory:
+// $WACLI_STORE_DIR (or ~/.wacli)/accounts/*/media.
+func wacliMediaDirs() []string {
+	root := os.Getenv("WACLI_STORE_DIR")
+	if root == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+		root = filepath.Join(home, ".wacli")
+	}
+	dirs, _ := filepath.Glob(filepath.Join(root, "accounts", "*", "media"))
+	return dirs
+}
+
+// pruneWacliMedia deletes downloaded WhatsApp media files not used in
+// mediaMaxAge, then removes the per-message directories that leaves empty.
+// Meant to run once per start, in the background, for the WhatsApp backend
+// only (Apple Messages attachments are Messages.app's own files).
+func pruneWacliMedia() {
+	cutoff := time.Now().Add(-mediaMaxAge)
+	for _, root := range wacliMediaDirs() {
+		var dirs []string
+		filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if path != root {
+					dirs = append(dirs, path)
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			if info, err := d.Info(); err == nil && info.ModTime().Before(cutoff) {
+				os.Remove(path)
+			}
+			return nil
+		})
+		// Deepest first, so a parent empties out after its children go.
+		// os.Remove refuses non-empty directories, so this only drops
+		// the ones the pass above emptied (or that were already empty).
+		for i := len(dirs) - 1; i >= 0; i-- {
+			os.Remove(dirs[i])
+		}
+	}
 }
 
 // saveMediaToDownloads downloads msgID's media (via downloadMedia, which
@@ -160,6 +231,106 @@ func extractVideoFrame(path string) (string, error) {
 		return "", fmt.Errorf("ffmpeg: %w: %s", err, out)
 	}
 	return tmp.Name(), nil
+}
+
+// readThumbCache returns the cached preview PNG for source media path, if
+// one exists (see thumbCachePath).
+func readThumbCache(path string) (data []byte, w, h int, ok bool) {
+	cp := thumbCachePath(path)
+	if cp == "" {
+		return nil, 0, 0, false
+	}
+	data, err := os.ReadFile(cp)
+	if err != nil {
+		return nil, 0, 0, false
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, 0, 0, false
+	}
+	// Bump mtime on every hit so pruneThumbCache expires by last use,
+	// not by creation: a thumbnail you keep scrolling past stays cached.
+	touchFile(cp)
+	return data, cfg.Width, cfg.Height, true
+}
+
+// thumbMaxAge is how long a cached preview can go unused before
+// pruneThumbCache deletes it.
+const thumbMaxAge = 30 * 24 * time.Hour
+
+// thumbCacheDir is where preview PNGs are cached, or "" if the OS has no
+// user cache dir.
+func thumbCacheDir() string {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "wtui", "thumbs")
+}
+
+// pruneThumbCache deletes cached previews not used in thumbMaxAge (see
+// readThumbCache's mtime bump), plus any .tmp file left behind by a write
+// interrupted more than an hour ago. Meant to run once per start, in the
+// background; a removed thumbnail is just re-rendered from the original
+// media on its next view.
+func pruneThumbCache() {
+	dir := thumbCacheDir()
+	if dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		maxAge := thumbMaxAge
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			maxAge = time.Hour
+		}
+		if now.Sub(info.ModTime()) > maxAge {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+// writeThumbCache stores data as source media path's cached preview PNG,
+// best-effort (a failed write just means the next load decodes again).
+func writeThumbCache(path string, data []byte) {
+	cp := thumbCachePath(path)
+	if cp == "" || os.MkdirAll(filepath.Dir(cp), 0o755) != nil {
+		return
+	}
+	tmp := cp + ".tmp"
+	if os.WriteFile(tmp, data, 0o644) == nil {
+		os.Rename(tmp, cp)
+	}
+}
+
+// thumbCachePath names the on-disk cache file for path's downscaled preview
+// PNG, keyed by path, size and preview size so a replaced source or a
+// changed previewMaxW/H misses. Returns "" if path can't be stat'd or there's
+// no user cache dir. A cached thumbnail's own dimensions stand in for the
+// original's: fitImage only needs the aspect ratio, which downscale keeps.
+func thumbCachePath(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	dir := thumbCacheDir()
+	if dir == "" {
+		return ""
+	}
+	// Not keyed on mtime: touchFile bumps the original's mtime on every use.
+	sum := sha1.Sum(fmt.Appendf(nil, "%s|%d|%dx%d", path, fi.Size(), previewMaxW, previewMaxH))
+	return filepath.Join(dir, hex.EncodeToString(sum[:])+".png")
 }
 
 // loadImagePNG reads an image file (jpeg, png, or webp — stickers are

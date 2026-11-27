@@ -161,7 +161,11 @@ type model struct {
 	// which ids are currently placed on screen, so the next frame knows
 	// which ones to delete before drawing (see allImageEscapes) instead of
 	// leaking a placement whose message scrolled out of view.
-	imgKittyID   map[string]int
+	imgKittyID map[string]int
+	// imgSent records which kitty image ids have already been uploaded to
+	// the terminal (kittyTransmitImage); placement deletes (d=i, lowercase)
+	// keep the data, so these only ever need re-placing.
+	imgSent      map[int]bool
 	imgIDSeq     int
 	activeImgIDs []int
 
@@ -297,6 +301,7 @@ func initialModel() model {
 		selectedMsg:    -1,
 		imgCache:       map[string]*imgEntry{},
 		imgKittyID:     map[string]int{},
+		imgSent:        map[int]bool{},
 		input:          ti,
 		search:         search,
 		filePathInput:  filePathInput,
@@ -536,6 +541,12 @@ func loadImage(jid, msgID, mediaType string) tea.Cmd {
 		if err != nil {
 			return imageLoadedMsg{jid: jid, msgID: msgID, err: err}
 		}
+		// Decoding a full-size photo and re-encoding it is the slow part;
+		// reuse the downscaled PNG from an earlier run when there is one.
+		if png, w, h, ok := readThumbCache(path); ok {
+			return imageLoadedMsg{jid: jid, msgID: msgID, png: png, w: w, h: h}
+		}
+		srcPath := path
 		if mediaType == "gif" {
 			framePath, err := extractVideoFrame(path)
 			if err != nil {
@@ -556,6 +567,9 @@ func loadImage(jid, msgID, mediaType string) tea.Cmd {
 					png, w, h, err = p, fw, fh, nil
 				}
 			}
+		}
+		if err == nil {
+			writeThumbCache(srcPath, png)
 		}
 		return imageLoadedMsg{jid: jid, msgID: msgID, png: png, w: w, h: h, err: err}
 	}
@@ -3207,7 +3221,14 @@ func (m *model) allImageEscapes() string {
 		// next frame's lines onto the wrong rows.
 		b.WriteString("\x1b7")
 		fmt.Fprintf(&b, "\x1b[%d;%dH", topRow, leftCol)
-		b.WriteString(kittyShowImage(e.png, id, cols, rows))
+		if !m.imgSent[id] {
+			// First time this frame needs it: upload once. Later frames
+			// (scrolling, redraws) only re-place it, which is a few bytes
+			// instead of the whole base64 PNG.
+			b.WriteString(kittyTransmitImage(e.png, id))
+			m.imgSent[id] = true
+		}
+		b.WriteString(kittyPlaceImage(id, cols, rows))
 		b.WriteString("\x1b8")
 	}
 	return b.String()
@@ -3593,6 +3614,11 @@ func main() {
 		}
 		fmt.Println("wrote", path)
 		return
+	}
+
+	go pruneThumbCache()
+	if _, ok := be.(wacliBackend); ok {
+		go pruneWacliMedia()
 	}
 
 	m := initialModel()
