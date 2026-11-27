@@ -63,3 +63,20 @@ func unsupportedAction(action string) (feature string, unsupported bool) {
 	}
 	return "", false
 }
+
+// messageSearcher is an optional Backend feature: full-history search of
+// one chat, beyond the messages wtui has loaded. Backends without it fall
+// back to filtering the loaded messages only.
+type messageSearcher interface {
+	// SearchMessages returns up to limit of chatID's messages matching
+	// query, in no particular order.
+	SearchMessages(chatID, query string, limit int) ([]Message, error)
+}
+
+// historyBackfiller is an optional Backend feature: asking the phone for
+// messages older than anything stored locally.
+type historyBackfiller interface {
+	// BackfillHistory requests up to count older messages for chatID and
+	// reports how many were added to the local store.
+	BackfillHistory(chatID string, count int) (added int, err error)
+}

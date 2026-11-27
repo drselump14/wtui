@@ -25,7 +25,8 @@ import (
 
 const (
 	refreshInterval = 3 * time.Second
-	msgLimit        = 200
+	msgLimit        = 200  // messages per page: first load, and each "load earlier" step
+	maxMsgWindow    = 5000 // most messages wtui will hold for one chat (search jumps, load earlier)
 	listWidth       = 26
 )
 
@@ -74,6 +75,10 @@ type mentionsCheckedMsg struct {
 
 type messagesLoadedMsg struct {
 	jid      string
+	limit    int    // how many messages were requested (the window size this load reflects)
+	start    bool   // the store had fewer than limit messages: nothing older is stored locally
+	target   string // MsgID this load was fetching for a search jump; "" for a plain load
+	jumpTo   string // target, if it was found within maxMsgWindow; "" otherwise
 	msgs     []Message
 	names    map[string]string           // newly resolved @mention IDs → names, to merge into m.mentionNames
 	reactors map[string][]reactionDetail // target MsgID → who reacted with what, to merge into m.reactors
@@ -225,6 +230,22 @@ type model struct {
 	msgSearching bool   // true while the open chat's "/" search bar is focused
 	msgQuery     string // live query text; jumps the selection to the nearest match
 
+	// Full-history search (enter in the "/" bar, when the backend is a
+	// messageSearcher): every hit in the open chat, oldest first, and the
+	// one n/p last jumped to. Empty means n/p fall back to the loaded
+	// messages only.
+	searchHits   []Message
+	searchHitIdx int
+	searchBusy   bool   // a SearchMessages call is in flight
+	pendingJump  string // search hit MsgID a bigger-window load is fetching
+
+	// msgWindow is how many of the open chat's latest messages to load;
+	// "load earlier" and search jumps grow it, switching chats resets it.
+	msgWindow    int
+	loadingOlder bool // a bigger-window load is in flight
+	historyStart bool // the last load got everything stored locally for this chat
+	backfilling  bool // a phone history backfill is in flight
+
 	// unread holds MsgIDs of incoming messages that arrived unread: the
 	// chat's last openUnread incoming messages when it was opened, plus
 	// any new incoming ones that show up while it stays open. Cleared on
@@ -302,6 +323,7 @@ func initialModel() model {
 		imgCache:       map[string]*imgEntry{},
 		imgKittyID:     map[string]int{},
 		imgSent:        map[int]bool{},
+		msgWindow:      msgLimit,
 		input:          ti,
 		search:         search,
 		filePathInput:  filePathInput,
@@ -440,12 +462,37 @@ func checkMentions(toCheck map[string]int, ownIDs map[string]bool) tea.Cmd {
 // known is the model's mentionNames cache so far; newly resolved names
 // come back on the result for the caller to merge in (this runs off the
 // main goroutine, so it can't write to the model directly).
-func loadMessages(jid string, known map[string]string) tea.Cmd {
+func loadMessages(jid string, known map[string]string, limit int) tea.Cmd {
+	return loadMessagesUntil(jid, known, limit, "")
+}
+
+// loadMessagesUntil is loadMessages that, given a targetID, keeps doubling
+// the window (up to maxMsgWindow) until that message is included, so a
+// search hit older than what's loaded can be jumped to. The result's
+// jumpTo is set only if the target was found.
+func loadMessagesUntil(jid string, known map[string]string, limit int, targetID string) tea.Cmd {
 	return func() tea.Msg {
-		msgs, err := be.FetchMessages(jid, msgLimit)
-		if err != nil {
-			return messagesLoadedMsg{jid: jid, err: err}
+		var msgs []Message
+		var err error
+		jumpTo := ""
+		for {
+			msgs, err = be.FetchMessages(jid, limit)
+			if err != nil {
+				return messagesLoadedMsg{jid: jid, target: targetID, err: err}
+			}
+			if targetID == "" {
+				break
+			}
+			if slices.ContainsFunc(msgs, func(mm Message) bool { return mm.MsgID == targetID }) {
+				jumpTo = targetID
+				break
+			}
+			if len(msgs) < limit || limit >= maxMsgWindow {
+				break // not in the store, or too far back to load
+			}
+			limit = min(limit*2, maxMsgWindow)
 		}
+		start := len(msgs) < limit
 
 		// wacli stores a reaction as a message of its own; pull those out
 		// into a target-MsgID → who-reacted-with-what map (see
@@ -493,7 +540,7 @@ func loadMessages(jid string, known map[string]string) tea.Cmd {
 		for i := range msgs {
 			msgs[i].DisplayText = expandMentions(msgs[i].DisplayText, all)
 		}
-		return messagesLoadedMsg{jid: jid, msgs: msgs, names: names, reactors: reactors}
+		return messagesLoadedMsg{jid: jid, limit: limit, start: start, target: targetID, jumpTo: jumpTo, msgs: msgs, names: names, reactors: reactors}
 	}
 }
 
@@ -1489,6 +1536,12 @@ func (m *model) switchChat(c Chat) {
 	m.openMsgs = nil
 	m.serverMsgs = nil
 	m.msgQuery = ""
+	m.searchHits = nil
+	m.searchBusy = false
+	m.msgWindow = msgLimit
+	m.loadingOlder = false
+	m.historyStart = false
+	m.backfilling = false
 	m.unread = map[string]bool{}
 	m.openUnread = c.UnreadCount
 	m.selectedMsg = -1
@@ -1517,7 +1570,7 @@ func (m model) stepChat(next bool) (tea.Model, tea.Cmd) {
 		m.replyToID = ""
 		m.replyPreview = ""
 	}
-	cmds = append(cmds, loadMessages(c.JID, m.mentionNames))
+	cmds = append(cmds, loadMessages(c.JID, m.mentionNames, m.msgWindow))
 	return m, tea.Batch(cmds...)
 }
 
@@ -1543,7 +1596,7 @@ func (m model) stepUnreadChat() (tea.Model, tea.Cmd) {
 			m.replyToID = ""
 			m.replyPreview = ""
 		}
-		cmds = append(cmds, loadMessages(c.JID, m.mentionNames))
+		cmds = append(cmds, loadMessages(c.JID, m.mentionNames, m.msgWindow))
 		return m, tea.Batch(cmds...)
 	}
 	m.notice = "no unread chats"
@@ -1573,8 +1626,16 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		cmds := []tea.Cmd{loadChats(), tick()}
+		// Back at the newest message with no search active: drop the older
+		// messages "load earlier" or a search jump pulled in, so the
+		// every-few-seconds refresh doesn't keep re-rendering thousands.
+		if m.msgWindow > msgLimit && len(m.searchHits) == 0 && !m.loadingOlder &&
+			len(m.openMsgs) > 0 && m.selectedMsg >= len(m.openMsgs)-1 {
+			m.msgWindow = msgLimit
+			m.historyStart = false
+		}
 		if m.openJID != "" {
-			cmds = append(cmds, loadMessages(m.openJID, m.mentionNames))
+			cmds = append(cmds, loadMessages(m.openJID, m.mentionNames, m.msgWindow))
 		}
 		return m, tea.Batch(cmds...)
 
@@ -1626,7 +1687,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cursor = i
 				m.focusList = false
 				m.switchChat(c)
-				return m, tea.Batch(markChatReadCmd(c.JID), loadMessages(c.JID, m.mentionNames), mentionCmd)
+				return m, tea.Batch(markChatReadCmd(c.JID), loadMessages(c.JID, m.mentionNames, m.msgWindow), mentionCmd)
 			}
 			// Not found yet (e.g. wacli's store hasn't synced it in); the
 			// next refresh's chatsLoadedMsg retries since startJID is kept.
@@ -1660,7 +1721,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case previewLoadMsg:
 		if msg.jid == m.openJID && m.openMsgs == nil {
-			return m, loadMessages(msg.jid, m.mentionNames)
+			return m, loadMessages(msg.jid, m.mentionNames, m.msgWindow)
 		}
 		return m, nil
 
@@ -1668,11 +1729,35 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.jid != m.openJID {
 			return m, nil // stale response from a chat we've since left
 		}
+		if msg.err == nil && msg.limit < m.msgWindow {
+			// A smaller-window load (e.g. the periodic refresh) that was
+			// already in flight when the window grew: applying it would
+			// drop the older messages just loaded.
+			return m, nil
+		}
+		// A search-jump load answers m.pendingJump; any other load
+		// (periodic refresh, load earlier) leaves a pending jump waiting.
+		isJump := msg.target != "" && msg.target == m.pendingJump
 		if msg.err != nil {
+			if isJump || m.pendingJump == "" {
+				m.loadingOlder = false
+				m.pendingJump = ""
+			}
 			m.err = logErr(msg.err)
 			return m, nil
 		}
 		m.err = ""
+		m.msgWindow = msg.limit
+		m.historyStart = msg.start
+		wasLoadingOlder := m.loadingOlder && m.pendingJump == ""
+		if isJump || m.pendingJump == "" {
+			m.loadingOlder = false
+			m.pendingJump = ""
+		}
+		prevSelID := ""
+		if m.selectedMsg >= 0 && m.selectedMsg < len(m.openMsgs) {
+			prevSelID = m.openMsgs[m.selectedMsg].MsgID
+		}
 		if len(msg.names) > 0 {
 			if m.mentionNames == nil {
 				m.mentionNames = map[string]string{}
@@ -1703,8 +1788,24 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				m.selectedMsg = len(m.openMsgs) - 1
 			}
+		case isJump && msg.jumpTo == "":
+			m.notice = fmt.Sprintf("that match is older than the latest %d messages wtui can load", maxMsgWindow)
+		case isJump:
+			if idx := m.msgIndex(msg.jumpTo); idx >= 0 {
+				m.selectedMsg = idx
+			}
 		case wasAtNewest || m.selectedMsg >= len(m.openMsgs):
 			m.selectedMsg = len(m.openMsgs) - 1
+		default:
+			// Keep the cursor on the same message, not the same row index:
+			// loading older messages shifts every index down.
+			if idx := m.msgIndex(prevSelID); idx >= 0 {
+				m.selectedMsg = idx
+			}
+		}
+		if wasLoadingOlder && msg.jumpTo == "" && m.selectedMsg > 0 && prevSelID != "" && m.msgIndex(prevSelID) == m.selectedMsg {
+			// "Load earlier": step onto the newly loaded message just above.
+			m.selectedMsg--
 		}
 		m.rebuildContent()
 		if landedOnUnread {
@@ -1717,6 +1818,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.scrollToSelection()
 		}
 		return m, m.loadSelectedImage()
+
+	case searchDoneMsg:
+		return m.handleSearchDone(msg)
+
+	case backfillDoneMsg:
+		return m.handleBackfillDone(msg)
 
 	case imageLoadedMsg:
 		if msg.jid != m.openJID {
@@ -1761,7 +1868,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = logErr(msg.err)
 			return m, nil
 		}
-		return m, loadMessages(m.openJID, m.mentionNames)
+		return m, loadMessages(m.openJID, m.mentionNames, m.msgWindow)
 
 	case deleteSentMsg:
 		for i, id := range m.delSends {
@@ -1774,7 +1881,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = logErr(msg.err)
 			return m, nil
 		}
-		return m, loadMessages(m.openJID, m.mentionNames)
+		return m, loadMessages(m.openJID, m.mentionNames, m.msgWindow)
 
 	case pendingSentMsg:
 		return m, m.finishSend(msg)
@@ -2137,7 +2244,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.switchChat(c)
 				}
 				if m.openMsgs == nil {
-					cmds = append(cmds, loadMessages(c.JID, m.mentionNames))
+					cmds = append(cmds, loadMessages(c.JID, m.mentionNames, m.msgWindow))
 				}
 				return m, tea.Batch(cmds...)
 			case "prev":
@@ -2166,12 +2273,18 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "close":
 				m.msgSearching = false
 				m.msgQuery = ""
+				m.searchHits = nil
 				m.search.Blur()
 				m.search.Reset()
 				return m, nil
 			case "commit":
 				m.msgSearching = false
 				m.search.Blur()
+				// Search the whole chat history, not just what's loaded;
+				// n/p then walk those hits (see handleSearchDone).
+				if cmd := m.searchHistoryCmd(m.msgQuery); cmd != nil {
+					return m, tea.Batch(cmd, m.loadSelectedImage())
+				}
 				if len(m.messageMatches()) == 0 {
 					m.msgQuery = ""
 				}
@@ -2188,6 +2301,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.search, cmd = m.search.Update(msg)
 				m.msgQuery = m.search.Value()
 				if m.msgQuery != old {
+					m.searchHits = nil
 					from := m.selectedMsg
 					if from < 0 {
 						from = 0
@@ -2320,6 +2434,8 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.selectedMsg--
 				m.rebuildContent()
 				m.scrollToSelection()
+			} else if m.selectedMsg == 0 {
+				return m, m.loadOlder()
 			}
 			return m, m.loadSelectedImage()
 		case "vimUp":
@@ -2330,6 +2446,8 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.selectedMsg--
 				m.rebuildContent()
 				m.scrollToSelection()
+			} else if m.selectedMsg == 0 {
+				return m, m.loadOlder()
 			}
 			return m, m.loadSelectedImage()
 		case "down":
@@ -2367,6 +2485,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.msgSearching = true
 			m.msgQuery = ""
+			m.searchHits = nil
 			m.search.Prompt = "/ "
 			m.search.Placeholder = "search messages…"
 			m.search.Reset()
@@ -2391,7 +2510,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						m.switchChat(c)
 					}
 					if m.openMsgs == nil {
-						cmds = append(cmds, loadMessages(c.JID, m.mentionNames))
+						cmds = append(cmds, loadMessages(c.JID, m.mentionNames, m.msgWindow))
 					}
 					return m, tea.Batch(cmds...)
 				}
@@ -2572,20 +2691,29 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "switchChat":
 			return m.stepChat(key == "ctrl+n" || key == "J")
 		case "nextMatch":
-			if m.msgQuery == "" {
-				return m, nil
+			// n goes back in time (older), like searching upward from the
+			// newest message; p comes forward again.
+			if len(m.searchHits) > 0 {
+				return m, m.stepHit(-1)
 			}
-			m.nextMessageMatch(1)
-			return m, m.loadSelectedImage()
-		case "prevMatch":
 			if m.msgQuery == "" {
 				return m, nil
 			}
 			m.nextMessageMatch(-1)
 			return m, m.loadSelectedImage()
+		case "prevMatch":
+			if len(m.searchHits) > 0 {
+				return m, m.stepHit(1)
+			}
+			if m.msgQuery == "" {
+				return m, nil
+			}
+			m.nextMessageMatch(1)
+			return m, m.loadSelectedImage()
 		case "clearFilter":
 			if m.msgQuery != "" {
 				m.msgQuery = ""
+				m.searchHits = nil
 				m.search.Reset()
 			}
 			return m, nil
@@ -2609,7 +2737,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // in the terminal. Any key closes it.
 func renderHelp(width, height int) string {
 	rows := [][2]string{
-		{"j/k, ↑/↓", "move selection"},
+		{"j/k, ↑/↓", "move selection; ↑ past the oldest loaded message loads earlier ones"},
 		{"gg / G", "jump to first / last"},
 		{"ctrl+d / ctrl+u", "half page down / up"},
 		{"ctrl+n / ctrl+p", "next / previous chat (also while composing)"},
@@ -2633,7 +2761,7 @@ func renderHelp(width, height int) string {
 		{"y", "copy selected message's text to clipboard"},
 		{"Y", "copy selected message's id to clipboard (debugging)"},
 		{"/", "search messages in this chat"},
-		{"n / p", "next / previous search match"},
+		{"n / p", "older / newer search match (whole chat history)"},
 		{keyHint("browse", "searchChats", "^g"), "search chats (opens a modal)"},
 		{"esc / h", "clear in-chat message search"},
 		{"q, ctrl+c", "quit"},
@@ -2828,8 +2956,15 @@ func (m model) viewContent() string {
 		footer = "enter: send  shift+enter: new line  ctrl+g: edit in $EDITOR  ctrl+v: paste image  esc: cancel"
 	} else if m.msgSearching {
 		footer = m.matchStatus() + "^n/^p: next/prev match  enter: done  esc: cancel"
+	} else if m.searchBusy {
+		footer = "searching chat history…"
 	} else if m.msgQuery != "" {
-		footer = m.matchStatus() + "n/p: next/prev match  esc: clear search  ?: help"
+		footer = m.matchStatus() + "n/p: older/newer match  esc: clear search  ?: help"
+	}
+	if m.loadingOlder {
+		footer = "loading older messages…"
+	} else if m.backfilling {
+		footer = "asking your phone for older messages…"
 	}
 	if m.videoLoading {
 		verb := "downloading"
@@ -2871,18 +3006,18 @@ func (m model) viewContent() string {
 			unreadBadge = ""
 		}
 	}
+	// Vim-style mode badge at the far left, then the hotlist.
+	left := m.modeBadge() + " "
+	if unreadBadge != "" && lipgloss.Width(left)+lipgloss.Width(unreadBadge)+2 <= m.width {
+		left += unreadBadge + "  "
+	}
 	// One row only: a wrapped footer would push the layout (and the inline
 	// image's absolute position) down a line.
-	footerW := m.width
-	if unreadBadge != "" {
-		footerW = max(m.width-lipgloss.Width(unreadBadge)-2, 0)
-	}
+	footerW := max(m.width-lipgloss.Width(left), 0)
 	footer = ansi.Truncate(footer, footerW, "…")
-	// Key hints sit at the bottom right, leaving the left for the hotlist.
-	footerLine := lipgloss.NewStyle().Foreground(rcDim).Width(footerW).Align(lipgloss.Right).Render(footer)
-	if unreadBadge != "" {
-		footerLine = lipgloss.JoinHorizontal(lipgloss.Top, unreadBadge+"  ", footerLine)
-	}
+	// Key hints sit at the bottom right, leaving the left for the badges.
+	footerLine := lipgloss.JoinHorizontal(lipgloss.Top, left,
+		lipgloss.NewStyle().Foreground(rcDim).Width(footerW).Align(lipgloss.Right).Render(footer))
 
 	screen := body + "\n" + taskLine + "\n" + footerLine
 	if m.err != "" {
@@ -2935,11 +3070,33 @@ func overlayCenter(bg, fg string, width, height int) string {
 	return strings.Join(bgLines, "\n")
 }
 
+// modeBadge renders the vim-style mode indicator at the left of the
+// footer: INSERT while composing, SEARCH while typing a search or while
+// one is active (n/p walk its hits; esc leaves it), else NORMAL.
+func (m model) modeBadge() string {
+	label, bg := "NORMAL", rcBlue
+	switch {
+	case m.composing:
+		label, bg = "INSERT", rcGreen
+	case m.msgSearching || m.chatSearchOpen || m.msgQuery != "":
+		label, bg = "SEARCH", rcYellow
+	}
+	return lipgloss.NewStyle().Bold(true).Foreground(rcBg).Background(bg).Padding(0, 1).Render(label)
+}
+
 // matchStatus renders the "match i/N" prefix for the in-chat search
 // footer, or "no matches" when the query hits nothing.
 func (m model) matchStatus() string {
 	if m.msgQuery == "" {
 		return ""
+	}
+	if n := len(m.searchHits); n > 0 {
+		// Numbered from the newest hit, since n walks back in time.
+		suffix := ""
+		if n >= searchLimit {
+			suffix = "+"
+		}
+		return fmt.Sprintf("match %d/%d%s  ", n-m.searchHitIdx, n, suffix)
 	}
 	matches := m.messageMatches()
 	if len(matches) == 0 {

@@ -196,7 +196,7 @@ func (m *model) finishSend(msg pendingSentMsg) tea.Cmd {
 		m.mergePending()
 		m.rebuildContent()
 		if msg.err == nil {
-			cmds = append(cmds, loadMessages(jid, m.mentionNames))
+			cmds = append(cmds, loadMessages(jid, m.mentionNames, m.msgWindow))
 		}
 	}
 	return tea.Batch(cmds...)

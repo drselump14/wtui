@@ -353,3 +353,39 @@ func deref(s *string) string {
 	}
 	return *s
 }
+
+// searchLimit caps how many hits one in-chat search pulls from wacli.
+const searchLimit = 1000
+
+// SearchMessages runs wacli's full-text search (FTS5, prefix-matching each
+// word) over chatJID's whole local history.
+func (wacliBackend) SearchMessages(chatJID, query string, limit int) ([]Message, error) {
+	var env envelope[messagesPage]
+	// "--" so a query starting with "-" isn't parsed as a flag.
+	if err := runWacli(&env, "messages", "search", "--chat", chatJID, "--limit", fmt.Sprint(limit), "--", query); err != nil {
+		return nil, err
+	}
+	if !env.Success {
+		return nil, fmt.Errorf("wacli: %s", deref(env.Error))
+	}
+	return env.Data.Messages, nil
+}
+
+type backfillResult struct {
+	MessagesAdded int `json:"messages_added"`
+}
+
+// BackfillHistory asks the phone for up to count messages older than the
+// oldest one stored for chatJID. wacli can't hand this to a running
+// `sync --follow` the way it does sends and media downloads, so it fails
+// with a store-lock error while sync runs.
+func (wacliBackend) BackfillHistory(chatJID string, count int) (int, error) {
+	var env envelope[backfillResult]
+	if err := runWacli(&env, "history", "backfill", "--chat", chatJID, "--count", fmt.Sprint(count), "--requests", "1"); err != nil {
+		return 0, err
+	}
+	if !env.Success {
+		return 0, fmt.Errorf("wacli: %s", deref(env.Error))
+	}
+	return env.Data.MessagesAdded, nil
+}
