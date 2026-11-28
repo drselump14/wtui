@@ -136,8 +136,26 @@ type imgEntry struct {
 	png     []byte
 	err     string
 	loading bool
-	w, h    int // source pixel dimensions, used to fit the inline preview
+	w, h    int       // source pixel dimensions, used to fit the inline preview
+	fails   int       // consecutive failed loads
+	retryAt time.Time // after a failure, when loadSelectedImage may try again
 }
+
+// imgMaxFails is how many times in a row a preview may fail before
+// loadSelectedImage gives up on it for the rest of the session; failures
+// are often transient (wacli's phone re-upload request expiring while
+// many downloads queue up), so each one backs off and retries.
+const imgMaxFails = 4
+
+// imgRetryDelay is the backoff after the n-th consecutive failure.
+func imgRetryDelay(n int) time.Duration {
+	return time.Duration(n*n) * 20 * time.Second
+}
+
+// imgDownloadSlots caps concurrent media downloads for inline previews.
+// Opening a chat queues one per image; firing them all at once floods
+// wacli sync's IPC queue until phone re-upload requests expire.
+var imgDownloadSlots = make(chan struct{}, 3)
 
 type model struct {
 	chats       []Chat
@@ -162,17 +180,23 @@ type model struct {
 
 	// imgKittyID assigns each previewed message's MsgID a stable kitty
 	// graphics image id (the protocol's "i=" field is numeric), handed out
-	// by imgIDSeq the first time that message is drawn. activeImgIDs is
-	// which ids are currently placed on screen, so the next frame knows
-	// which ones to delete before drawing (see allImageEscapes) instead of
-	// leaking a placement whose message scrolled out of view.
+	// by imgIDSeq the first time that message is drawn.
 	imgKittyID map[string]int
-	// imgSent records which kitty image ids have already been uploaded to
-	// the terminal (kittyTransmitImage); placement deletes (d=i, lowercase)
-	// keep the data, so these only ever need re-placing.
-	imgSent      map[int]bool
-	imgIDSeq     int
-	activeImgIDs []int
+	imgIDSeq   int
+	// imgPlacementDims records the cols x rows each kitty image id's
+	// Unicode-placeholder virtual placement (see kittyCreatePlacement) was
+	// last created at, so renderMessages only re-transmits/re-creates it
+	// when that's actually new or has changed (e.g. a resize). The
+	// placeholder TEXT that refers to the id is just ordinary rendered
+	// content (see renderMessages), so — unlike the old cursor-anchored
+	// placement this replaced — nothing here needs to track screen
+	// position or be redone on scroll: the terminal looks the image up by
+	// id wherever its placeholder text is currently drawn.
+	imgPlacementDims map[int][2]int
+	// pendingImgEsc accumulates the kitty transmit/create-placement escapes
+	// queued by the current Update cycle (see queueImgPlacements); the
+	// outer Update wrapper flushes it via tea.Raw and clears it.
+	pendingImgEsc string
 
 	// mentionNames caches @mention IDs (raw LID/phone digits embedded in
 	// message text) resolved to the mentioned contact's saved name, so
@@ -276,9 +300,6 @@ type model struct {
 	// the backend's count catches up (or on backends that can't mark read).
 	readUnread map[string]int
 
-	// lastImgEsc is the kitty image escape output last sent via tea.Raw
-	// (see imageEscapes), so it's only re-sent when it changes.
-	lastImgEsc string
 }
 
 func initialModel() model {
@@ -324,9 +345,9 @@ func initialModel() model {
 		showSidebar:    false,
 		ready:          false,
 		selectedMsg:    -1,
-		imgCache:       map[string]*imgEntry{},
-		imgKittyID:     map[string]int{},
-		imgSent:        map[int]bool{},
+		imgCache:         map[string]*imgEntry{},
+		imgKittyID:       map[string]int{},
+		imgPlacementDims: map[int][2]int{},
 		msgWindow:      msgLimit,
 		input:          ti,
 		search:         search,
@@ -589,7 +610,9 @@ func dedupRetriedMedia(msgs []Message) []Message {
 
 func loadImage(jid, msgID, mediaType string) tea.Cmd {
 	return func() tea.Msg {
+		imgDownloadSlots <- struct{}{}
 		path, err := be.DownloadMedia(jid, msgID)
+		<-imgDownloadSlots
 		if err != nil {
 			return imageLoadedMsg{jid: jid, msgID: msgID, err: err}
 		}
@@ -1246,20 +1269,29 @@ func (m model) hasSelectedImage() bool {
 
 // loadSelectedImage kicks off a download for every previewable message in
 // the open chat that isn't cached yet (every one gets its own inline
-// preview — see renderMessages and allImageEscapes — old or new, selected
-// or not), so the user never has to move the cursor onto a message just to
-// make its image load. Called after anything that can change the message
-// list.
+// preview — see renderMessages — old or new, selected or not), so the user
+// never has to move the cursor onto a message just to make its image load.
+// Called after anything that can change the message list.
 func (m model) loadSelectedImage() tea.Cmd {
 	if !kittySupported() {
 		return nil
 	}
 	var cmds []tea.Cmd
 	for _, msg := range m.openMsgs {
-		if !autoPreviewable(msg) || m.imgCache[msg.MsgID] != nil {
+		if !autoPreviewable(msg) {
 			continue
 		}
-		m.imgCache[msg.MsgID] = &imgEntry{loading: true}
+		e := m.imgCache[msg.MsgID]
+		switch {
+		case e == nil:
+			e = &imgEntry{}
+			m.imgCache[msg.MsgID] = e
+		case e.loading || e.png != nil:
+			continue
+		case e.fails >= imgMaxFails || time.Now().Before(e.retryAt):
+			continue
+		}
+		e.loading = true
 		cmds = append(cmds, loadImage(m.openJID, msg.MsgID, msg.MediaType))
 	}
 	return tea.Batch(cmds...)
@@ -1325,9 +1357,10 @@ func oldestUnreadIndex(msgs []Message, unread map[string]bool) int {
 func (m *model) rebuildContent() {
 	w := m.msgPaneWidth()
 	m.viewport.SetWidth(w)
-	content, lineStart := renderMessages(m.openMsgs, w, m.selectedMsg, m.unread, m.sendStatusLabels(), m.reactors)
+	content, lineStart, needs := m.renderMessages(w)
 	m.msgLineStart = lineStart
 	m.viewport.SetContent(content)
+	m.queueImgPlacements(needs)
 }
 
 // scrollToSelection adjusts the viewport's scroll offset, if needed, so
@@ -1435,12 +1468,15 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 	// Bubble Tea v2's cell-based renderer drops escape sequences embedded
-	// in View's content, so the kitty inline image is written out of band
-	// with tea.Raw — and only when it changes, since each emission
-	// re-transmits the whole PNG.
-	if esc := nm.imageEscapes(); esc != nm.lastImgEsc {
-		nm.lastImgEsc = esc
-		cmd = tea.Batch(cmd, tea.Raw(esc))
+	// in View's content, so a newly needed kitty image transmit/placement
+	// (see queueImgPlacements) is written out of band with tea.Raw. This
+	// is idempotent and position-independent — it only ever creates an
+	// id's virtual placement, never moves one — so unlike the image
+	// escapes this replaced, it needs no in-flight gating against
+	// Bubble Tea's async Cmd dispatch.
+	if nm.pendingImgEsc != "" {
+		cmd = tea.Batch(cmd, tea.Raw(nm.pendingImgEsc))
+		nm.pendingImgEsc = ""
 	}
 	return nm, cmd
 }
@@ -1855,9 +1891,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleBackfillDone(msg)
 
 	case imageLoadedMsg:
-		if msg.jid != m.openJID {
-			return m, nil // stale: left this chat before the download finished
-		}
+		// Store the result even if the user has since left the chat:
+		// imgCache is keyed by message ID, and dropping it would leave
+		// the entry stuck "loading" so the preview never loads again.
 		e := m.imgCache[msg.msgID]
 		if e == nil {
 			e = &imgEntry{}
@@ -1866,9 +1902,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		e.loading = false
 		if msg.err != nil {
 			e.err = logErr(msg.err)
+			e.fails++
+			e.retryAt = time.Now().Add(imgRetryDelay(e.fails))
 		} else {
 			e.png = msg.png
 			e.w, e.h = msg.w, msg.h
+			e.err, e.fails = "", 0
 		}
 		return m, nil
 
@@ -3315,33 +3354,6 @@ func (m model) listBottomLine() string {
 	return lipgloss.NewStyle().Foreground(rcDim).Render(keyHint("browse", "searchChats", "^g") + ": search chats")
 }
 
-// imageEscapes is the kitty graphics output the current screen calls for:
-// every visible message's inline image on the main view (see
-// allImageEscapes), or just deleting whatever was placed last frame when a
-// popup or full-screen overlay covers the message pane (so images aren't
-// drawn over them). Update emits it via tea.Raw whenever it changes.
-func (m *model) imageEscapes() string {
-	if !kittySupported() {
-		return ""
-	}
-	if !m.ready || m.showReactors || m.showHelp || m.chatSearchOpen || m.err != "" || m.notice != "" {
-		return m.clearActiveImages()
-	}
-	return m.allImageEscapes()
-}
-
-// clearActiveImages deletes every image placement left over from the last
-// frame (tracked in activeImgIDs) and forgets them, so a message pane that's
-// now covered or empty doesn't leave stale pixels on screen.
-func (m *model) clearActiveImages() string {
-	var b strings.Builder
-	for _, id := range m.activeImgIDs {
-		b.WriteString(kittyDeleteImage(id))
-	}
-	m.activeImgIDs = nil
-	return b.String()
-}
-
 // kittyIDFor returns msgID's stable kitty graphics image id, assigning the
 // next one the first time it's asked for. IDs are never reused across
 // messages within a run, so a placement from an old frame can never be
@@ -3355,69 +3367,32 @@ func (m *model) kittyIDFor(msgID string) int {
 	return m.imgIDSeq
 }
 
-// allImageEscapes returns the kitty graphics escape sequences (invisible,
-// zero-width control bytes) that draw every currently-visible previewable
-// message's image into the blank rows renderMessages reserved below its
-// "🖼 [image]" marker, each positioned via its own absolute cursor move
-// relative to the viewport's current scroll offset. Appending this to the
-// footer (rather than embedding it in the pane's own rendered string) means
-// it naturally gets re-sent by bubbletea's line-diffing renderer exactly
-// when the scroll position or a cached image changes — the footer's own
-// string differs byte-for-byte whenever that happens — and skipped
-// otherwise. It always deletes every placement from the previous frame
-// first (see clearActiveImages), so an image whose message scrolled out of
-// view doesn't leave stale pixels, and a message that's still visible but
-// moved a line (e.g. a message above it changed height) gets redrawn at its
-// new position rather than the old one.
-func (m *model) allImageEscapes() string {
-	if !kittySupported() {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString(m.clearActiveImages())
+// imgPlacementNeed is one image renderMessages drew Unicode-placeholder
+// text for (see kittyPlaceholderRow): the virtual placement that text
+// refers to must exist at this id/cols/rows (see queueImgPlacements).
+type imgPlacementNeed struct {
+	id         int
+	png        []byte
+	cols, rows int
+}
 
-	for i, msg := range m.openMsgs {
-		if !autoPreviewable(msg) || i+1 >= len(m.msgLineStart) {
+// queueImgPlacements diffs needs against m.imgPlacementDims — what's
+// already been transmitted and given a virtual placement at this size —
+// and appends the kitty escapes for whichever ones are new or resized onto
+// m.pendingImgEsc, for the Update wrapper to flush via tea.Raw. Unlike the
+// old cursor-anchored placement this replaced, this is pure bookkeeping
+// about image *identity*, never about where it's drawn on screen: the
+// placeholder text renderMessages already wrote into the viewport's
+// content is what positions the image, and that scrolls like any other
+// text with no help needed here.
+func (m *model) queueImgPlacements(needs []imgPlacementNeed) {
+	for _, n := range needs {
+		if d, ok := m.imgPlacementDims[n.id]; ok && d == [2]int{n.cols, n.rows} {
 			continue
 		}
-		e := m.imgCache[msg.MsgID]
-		if e == nil || e.png == nil {
-			continue
-		}
-		boxLine := m.msgLineStart[i] + 2 // header line + marker line
-		rel := boxLine - m.viewport.YOffset()
-		if rel < 0 || rel >= m.viewport.Height() {
-			continue
-		}
-		availRows := imageBoxRows
-		if rel+availRows > m.viewport.Height() {
-			availRows = m.viewport.Height() - rel
-		}
-		if availRows < 1 {
-			continue
-		}
-		cols, rows := fitImage(e.w, e.h, m.msgPaneWidth()-2, availRows)
-		topRow := 4 + rel        // msgPane border(1) + header(1) + divider(1), then rel lines into the viewport
-		leftCol := listWidth + 4 // listPane width+border, then msgPane's own border+inset
-		id := m.kittyIDFor(msg.MsgID)
-		m.activeImgIDs = append(m.activeImgIDs, id)
-		// Save/restore the cursor around the absolute move: bubbletea's
-		// renderer repaints relative to where it believes the cursor is (end
-		// of the footer), so leaving it parked at an image would shift the
-		// next frame's lines onto the wrong rows.
-		b.WriteString("\x1b7")
-		fmt.Fprintf(&b, "\x1b[%d;%dH", topRow, leftCol)
-		if !m.imgSent[id] {
-			// First time this frame needs it: upload once. Later frames
-			// (scrolling, redraws) only re-place it, which is a few bytes
-			// instead of the whole base64 PNG.
-			b.WriteString(kittyTransmitImage(e.png, id))
-			m.imgSent[id] = true
-		}
-		b.WriteString(kittyPlaceImage(id, cols, rows))
-		b.WriteString("\x1b8")
+		m.imgPlacementDims[n.id] = [2]int{n.cols, n.rows}
+		m.pendingImgEsc += kittyCreatePlacement(n.png, n.id, n.cols, n.rows)
 	}
-	return b.String()
 }
 
 func (m model) headerFor(jid string) string {
@@ -3523,12 +3498,14 @@ func renderChatList(chats []Chat, cursor int, openJID string, focused bool, widt
 
 // renderMessages builds the viewport content. selectedIdx's message, if
 // any, is drawn on a highlighted background across its full width. Every
-// previewable message (see autoPreviewable) gets the blank rows reserved
-// below its "🖼 [image]" marker that allImageEscapes draws into — old or
-// new, selected or not, so the user never has to move the cursor onto a
-// message just to see its image. lineStart[i] is the first content line of
-// msgs[i] (lineStart[len(msgs)] is the total line count), used to scroll a
-// selection fully into view.
+// previewable message (see autoPreviewable) gets imageBoxRows reserved
+// below its "🖼 [image]" marker, drawn with Unicode-placeholder image cells
+// when cached — old or new, selected or not, so the user never has to move
+// the cursor onto a message just to see its image. It also returns the set
+// of kitty image placements that placeholder text now calls for, for the
+// caller to queue (see queueImgPlacements). lineStart[i] is the first
+// content line of msgs[i] (lineStart[len(msgs)] is the total line count),
+// used to scroll a selection fully into view.
 // captionAwareText returns a message's body text, preferring MediaCaption
 // over wacli's generic "Sent <type>" DisplayText for media messages, while
 // keeping any "> quoted\n" reply header DisplayText already built.
@@ -3559,13 +3536,15 @@ func ownText(msg Message) string {
 	return ""
 }
 
-func renderMessages(msgs []Message, width int, selectedIdx int, unread map[string]bool, status map[string]sendLabel, reactors map[string][]reactionDetail) (string, []int) {
+func (m *model) renderMessages(width int) (string, []int, []imgPlacementNeed) {
+	msgs, selectedIdx, unread, status, reactors := m.openMsgs, m.selectedMsg, m.unread, m.sendStatusLabels(), m.reactors
 	if len(msgs) == 0 {
-		return lipgloss.NewStyle().Faint(true).Render("no messages"), nil
+		return lipgloss.NewStyle().Faint(true).Render("no messages"), nil, nil
 	}
 	var b strings.Builder
 	lineStart := make([]int, 0, len(msgs)+1)
 	line := 0
+	var needs []imgPlacementNeed
 
 	writeLine := func(s string) {
 		b.WriteString(s)
@@ -3642,9 +3621,33 @@ func renderMessages(msgs []Message, width int, selectedIdx int, unread map[strin
 				marker = "🎞 [gif]"
 			}
 			writeLine(row(marker, rcImage, true, rowBg))
-			// Reserve blank rows for the inline preview drawn by
-			// allImageEscapes, so the text below doesn't overlap it.
-			for range imageBoxRows {
+			// Reserve imageBoxRows lines for the inline preview. When the
+			// image is cached, drawn rows hold Unicode-placeholder cells
+			// (kittyPlaceholderRow) naming its kitty image id — ordinary
+			// rendered text that scrolls, wraps, and gets clipped by the
+			// viewport exactly like everything else, so a box scrolled half
+			// off-screen just shows a partial image for free, no clipping
+			// math needed here. Any rows left over (not yet cached, or a
+			// non-kitty terminal) stay blank, so the caption below always
+			// starts at the same offset either way.
+			drawn := 0
+			if kittySupported() {
+				if e := m.imgCache[msg.MsgID]; e != nil && e.png != nil {
+					// Leave one reserved row as a buffer: cellAspect (see
+					// fitImage) is a guess at the terminal's real cell pixel
+					// ratio, so an image sized to fill the box exactly can
+					// round up a row in the terminal's own scaling and bleed
+					// into the text drawn just after the box.
+					cols, rows := fitImage(e.w, e.h, width-2, imageBoxRows-1)
+					id := m.kittyIDFor(msg.MsgID)
+					needs = append(needs, imgPlacementNeed{id: id, png: e.png, cols: cols, rows: rows})
+					for r := range rows {
+						writeLine(row(kittyPlaceholderRow(id, r, cols), rcFg, false, rowBg))
+					}
+					drawn = rows
+				}
+			}
+			for range imageBoxRows - drawn {
 				writeLine(row("", rcFg, false, rowBg))
 			}
 		}
@@ -3694,7 +3697,7 @@ func renderMessages(msgs []Message, width int, selectedIdx int, unread map[strin
 		writeLine(row("", rcFg, false, rowBg))
 	}
 	lineStart = append(lineStart, line)
-	return b.String(), lineStart
+	return b.String(), lineStart, needs
 }
 
 // splitQuotedReply splits a reply's DisplayText into the quoted original
