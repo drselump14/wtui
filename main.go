@@ -204,15 +204,19 @@ type model struct {
 	// loadMessages only asks wacli about ones it hasn't seen yet.
 	mentionNames map[string]string
 
-	composing    bool           // true while the send box is focused and capturing input
-	pending      []pendingSend  // outgoing messages not yet confirmed by a reload (all chats), in send order
-	pendingSeq   int            // counter for pending placeholders' local MsgIDs
-	sendTicking  bool           // true while the sending spinner's tick loop is running
-	sendFrame    int            // spinner frame for in-flight placeholders
-	serverMsgs   []Message      // open chat's messages as last loaded from wacli; openMsgs adds placeholders
-	input        textarea.Model // multi-line send box
-	replyToID    string         // MsgID being replied to via "r"; "" means a plain send
-	replyPreview string         // short text shown above the send box while replying
+	composing bool // true while the send box is focused and capturing input
+	// composeNormal is vim's normal mode inside the send box: esc from
+	// typing keeps the draft and lets h/l/w/b/0/$… move the cursor
+	// instead of inserting (see composeNormalKey); i/a/A/I/o go back.
+	composeNormal bool
+	pending       []pendingSend  // outgoing messages not yet confirmed by a reload (all chats), in send order
+	pendingSeq    int            // counter for pending placeholders' local MsgIDs
+	sendTicking   bool           // true while the sending spinner's tick loop is running
+	sendFrame     int            // spinner frame for in-flight placeholders
+	serverMsgs    []Message      // open chat's messages as last loaded from wacli; openMsgs adds placeholders
+	input         textarea.Model // multi-line send box
+	replyToID     string         // MsgID being replied to via "r"; "" means a plain send
+	replyPreview  string         // short text shown above the send box while replying
 
 	draftImagePath string // staged attachment (clipboard paste or ctrl+t file) awaiting a caption + enter; "" means none
 	draftFileOwned bool   // true if draftImagePath is a wtui temp file (clipboard paste) to delete once sent/replaced/dropped; false for a user file (ctrl+t), left untouched on disk
@@ -2232,6 +2236,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, cmd
 				}
 			}
+			if m.composeNormal {
+				if handled, cmd := m.composeNormalKey(key); handled {
+					return m, cmd
+				}
+			}
 			switch appKeys.action("compose", key) {
 			case "cancel":
 				if m.mentionOpen || m.emojiOpen {
@@ -2251,7 +2260,14 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.draftFileOwned = false
 					return m, nil
 				}
-				m.composing = false
+				if !m.composeNormal && m.input.Value() != "" {
+					// Like vim: esc leaves typing for normal mode, keeping
+					// the draft so the cursor can be moved around it. A
+					// second esc (or esc on an empty draft) stops composing.
+					m.composeNormal = true
+					return m, nil
+				}
+				m.composing, m.composeNormal = false, false
 				m.replyToID = ""
 				m.replyPreview = ""
 				m.input.Blur()
@@ -2343,6 +2359,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				path, owned := m.draftImagePath, m.draftFileOwned
 				mentions := pendingMentionPhones(text)
 				m.input.Reset()
+				m.composeNormal = false // next message starts in insert, like a fresh compose
 				m.replyToID = ""
 				m.replyPreview = ""
 				m.draftImagePath = ""
@@ -2697,7 +2714,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "compose":
 			if !m.focusList && m.openJID != "" {
-				m.composing = true
+				m.composing, m.composeNormal = true, false
 				return m, m.input.Focus()
 			}
 			return m, nil
@@ -2735,7 +2752,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.err = "can't reply to a message that hasn't been sent yet"
 					return m, nil
 				}
-				m.composing = true
+				m.composing, m.composeNormal = true, false
 				m.replyToID = sel.MsgID
 				m.replyPreview = replyPreviewFor(sel)
 				return m, m.input.Focus()
@@ -2899,6 +2916,7 @@ func renderHelp(width, height int) string {
 		{"alt+b", "show/hide the chat list sidebar"},
 		{"alt+a", "jump to next unread chat (also while composing)"},
 		{"i", "compose a message (enter sends, shift+enter adds a new line)"},
+		{"esc (composing)", "normal mode in the send box: h/l/j/k, w/b, 0/$, g/G move; x/D/C delete; i/a/I/A/o type again; esc again closes"},
 		{"ctrl+v", "paste a clipboard image (while composing)"},
 		{"ctrl+t", "attach a file from this pc: yazi/lf/vifm/nnn if found, else type a path (while composing); a .webp sends as a sticker"},
 		{"@", "mention a sender in this chat (tab/enter picks, ↑/↓ moves)"},
@@ -3231,6 +3249,8 @@ func overlayCenter(bg, fg string, width, height int) string {
 func (m model) modeBadge() string {
 	label, bg := "NORMAL", rcBlue
 	switch {
+	case m.composing && m.composeNormal:
+		// still NORMAL, but the send box stays open with its draft
 	case m.composing:
 		label, bg = "INSERT", rcGreen
 	case m.msgSearching || m.chatSearchOpen || m.msgQuery != "":
