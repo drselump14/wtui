@@ -80,3 +80,26 @@ type historyBackfiller interface {
 	// reports how many were added to the local store.
 	BackfillHistory(chatID string, count int) (added int, err error)
 }
+
+// pollFetcher is an optional Backend feature: a poll's options and current
+// vote tally. Backends without it show a poll as its plain "Poll: …" text.
+type pollFetcher interface {
+	// FetchPoll returns the poll created by message msgID in chatID.
+	FetchPoll(chatID, msgID string) (*Poll, error)
+}
+
+// Poll is a poll message's options and votes, attached to its Message.
+type Poll struct {
+	Question   string         `json:"question"`
+	Options    []string       `json:"options"`
+	Selectable int            `json:"selectable_count"` // max picks; 0 = any number
+	Aggregates map[string]int `json:"aggregates"`       // option → vote count
+	Voters     []PollVoter    `json:"voters"`
+}
+
+// PollVoter is one participant's current picks on a poll.
+type PollVoter struct {
+	JID      string   `json:"jid"`
+	Name     string   `json:"name"`
+	Selected []string `json:"selected"`
+}

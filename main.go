@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"charm.land/bubbles/v2/key"
@@ -299,7 +300,6 @@ type model struct {
 	// opened here, so alt+a skips a chat we've already read even before
 	// the backend's count catches up (or on backends that can't mark read).
 	readUnread map[string]int
-
 }
 
 func initialModel() model {
@@ -341,20 +341,20 @@ func initialModel() model {
 	filePathInput.CharLimit = 1024
 
 	return model{
-		focusList:      false,
-		showSidebar:    false,
-		ready:          false,
-		selectedMsg:    -1,
+		focusList:        false,
+		showSidebar:      false,
+		ready:            false,
+		selectedMsg:      -1,
 		imgCache:         map[string]*imgEntry{},
 		imgKittyID:       map[string]int{},
 		imgPlacementDims: map[int][2]int{},
-		msgWindow:      msgLimit,
-		input:          ti,
-		search:         search,
-		filePathInput:  filePathInput,
-		mentionedChats: map[string]bool{},
-		lastUnreadSeen: map[string]int{},
-		readUnread:     map[string]int{},
+		msgWindow:        msgLimit,
+		input:            ti,
+		search:           search,
+		filePathInput:    filePathInput,
+		mentionedChats:   map[string]bool{},
+		lastUnreadSeen:   map[string]int{},
+		readUnread:       map[string]int{},
 	}
 }
 
@@ -544,6 +544,7 @@ func loadMessagesUntil(jid string, known map[string]string, limit int, targetID 
 			kept = append(kept, mm)
 		}
 		msgs = dedupRetriedMedia(kept)
+		msgs = attachPolls(jid, msgs)
 
 		var need []string
 		seen := map[string]bool{}
@@ -568,6 +569,92 @@ func loadMessagesUntil(jid string, known map[string]string, limit int, targetID 
 		}
 		return messagesLoadedMsg{jid: jid, limit: limit, start: start, target: targetID, jumpTo: jumpTo, msgs: msgs, names: names, reactors: reactors}
 	}
+}
+
+// pollVoteText is wacli's DisplayText for a poll-vote message.
+const pollVoteText = "Poll vote"
+
+// isPollMessage reports whether msg is a poll-creation message, which wacli
+// stores with the text "Poll: <question>".
+func isPollMessage(msg Message) bool {
+	return msg.MediaType == "" && msg.ReactionToID == "" && strings.HasPrefix(msg.Text, "Poll: ")
+}
+
+// attachPolls, on backends that can fetch polls, drops wacli's "Poll vote"
+// rows (the tally under the poll shows them instead, the way WhatsApp
+// itself does) and fills in Poll on each poll-creation message. Fetches run
+// concurrently and are best-effort: a poll that fails to load keeps its
+// plain "Poll: …" text.
+func attachPolls(jid string, msgs []Message) []Message {
+	pf, ok := be.(pollFetcher)
+	if !ok {
+		return msgs
+	}
+	out := msgs[:0]
+	for _, mm := range msgs {
+		if mm.MediaType == "" && mm.ReactionToID == "" && mm.Text == pollVoteText {
+			continue
+		}
+		out = append(out, mm)
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for i := range out {
+		if !isPollMessage(out[i]) {
+			continue
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if p, err := pf.FetchPoll(jid, out[i].MsgID); err == nil && len(p.Options) > 0 {
+				out[i].Poll = p
+			}
+		}(i)
+	}
+	wg.Wait()
+	return out
+}
+
+// pollTally returns each of p's options' vote count, whether the signed-in
+// account (own: its JID digits, see ownMentionIDs) picked it, and how many
+// people voted at all. wacli's aggregates are used when present; otherwise
+// the counts are rebuilt from the voter list.
+func pollTally(p *Poll, own map[string]bool) (counts []int, mine []bool, voters int) {
+	idx := make(map[string]int, len(p.Options))
+	for i, o := range p.Options {
+		idx[o] = i
+	}
+	counts = make([]int, len(p.Options))
+	mine = make([]bool, len(p.Options))
+	for _, v := range p.Voters {
+		if len(v.Selected) == 0 {
+			continue // retracted vote
+		}
+		voters++
+		id, _, _ := strings.Cut(v.JID, "@")
+		for _, sel := range v.Selected {
+			i, ok := idx[sel]
+			if !ok {
+				continue
+			}
+			if p.Aggregates == nil {
+				counts[i]++
+			}
+			if own[id] {
+				mine[i] = true
+			}
+		}
+	}
+	if p.Aggregates != nil {
+		for o, n := range p.Aggregates {
+			if i, ok := idx[o]; ok {
+				counts[i] = n
+			}
+		}
+	}
+	return counts, mine, voters
 }
 
 // retriedMediaWindow is how close together two media messages from the same
@@ -3663,6 +3750,48 @@ func (m *model) renderMessages(width int) (string, []int, []imgPlacementNeed) {
 		}
 		if selected && textColor == rcFg {
 			textColor = rcYellow // body text stands out yellow; deleted/revoked stays red
+		}
+		if p := msg.Poll; p != nil && !msg.Revoked && !msg.DeletedForMe {
+			for _, l := range wrapPlain("📊 "+p.Question, width) {
+				writeLine(row(l, textColor, true, rowBg))
+			}
+			counts, mine, voters := pollTally(p, m.ownMentionIDs)
+			top := slices.Max(counts)
+			barW := max(width-2, 1)
+			countW := len(fmt.Sprint(top)) + 1
+			for oi, opt := range p.Options {
+				mark := "○ "
+				if mine[oi] {
+					mark = "● "
+				}
+				lines := wrapPlain(opt, max(width-2-countW, 1))
+				for li, l := range lines {
+					prefix, suffix := "  ", ""
+					if li == 0 {
+						prefix = mark
+						suffix = fmt.Sprintf("%*d", countW, counts[oi])
+					}
+					l = prefix + l
+					if suffix != "" {
+						l += strings.Repeat(" ", max(width-lipgloss.Width(l)-lipgloss.Width(suffix), 0)) + suffix
+					}
+					writeLine(row(l, textColor, false, rowBg))
+				}
+				fill := 0
+				if top > 0 {
+					fill = counts[oi] * barW / top
+				}
+				bar := lipgloss.NewStyle().Background(rowBg).Render("  ") +
+					lipgloss.NewStyle().Foreground(rcGreen).Background(rowBg).Render(strings.Repeat("━", fill)) +
+					lipgloss.NewStyle().Foreground(rcReact).Background(rowBg).Render(strings.Repeat("─", barW-fill))
+				writeLine(bar)
+			}
+			kind := "select one"
+			if p.Selectable != 1 {
+				kind = "select multiple"
+			}
+			writeLine(row(fmt.Sprintf("%d voted · %s", voters, kind), rcQuote, false, rowBg))
+			text = ""
 		}
 		if text != "" {
 			quote, body := splitQuotedReply(text, ownText(msg))

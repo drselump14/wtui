@@ -54,6 +54,10 @@ type Message struct {
 	// the target message instead (see loadMessages).
 	ReactionToID  string `json:"ReactionToID"`
 	ReactionEmoji string `json:"ReactionEmoji"`
+
+	// Poll is filled in by loadMessages for a poll-creation message on
+	// backends that support it (see pollFetcher); never set by wacli's JSON.
+	Poll *Poll `json:"-"`
 }
 
 // wacliBackend is the WhatsApp Backend, driving the wacli CLI.
@@ -388,4 +392,16 @@ func (wacliBackend) BackfillHistory(chatJID string, count int) (int, error) {
 		return 0, fmt.Errorf("wacli: %s", deref(env.Error))
 	}
 	return env.Data.MessagesAdded, nil
+}
+
+// FetchPoll reads a poll's options and vote tally from wacli's local store.
+func (wacliBackend) FetchPoll(chatJID, msgID string) (*Poll, error) {
+	var env envelope[Poll]
+	if err := runWacli(&env, "poll", "show", "--to", chatJID, "--id", msgID); err != nil {
+		return nil, err
+	}
+	if !env.Success {
+		return nil, fmt.Errorf("wacli: %s", deref(env.Error))
+	}
+	return &env.Data, nil
 }
