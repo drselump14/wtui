@@ -1767,7 +1767,16 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.input.SetWidth(max(vpW-composePromptW, 10))
 		m.search.SetWidth(listWidth - len(m.search.Prompt) - 1)
-		return m, m.loadSelectedImage()
+		// A resize may mean a new terminal just attached (dtach -r winch
+		// sends one on every attach), which never saw the startup mode
+		// sequences or the kitty images sent to the old one. Re-assert the
+		// modes and re-transmit every image. See termResyncSeq.
+		m.imgPlacementDims = map[int][2]int{}
+		m.rebuildContent()
+		return m, tea.Batch(
+			tea.Sequence(tea.Raw(termResyncSeq), tea.ClearScreen),
+			m.loadSelectedImage(),
+		)
 
 	case tickMsg:
 		cmds := []tea.Cmd{loadChats(), tick()}
