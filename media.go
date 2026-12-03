@@ -235,6 +235,29 @@ func extractVideoFrame(path string) (string, error) {
 
 // readThumbCache returns the cached preview PNG for source media path, if
 // one exists (see thumbCachePath).
+// syncPreviewSuffix names the downscaled PNG `wacli sync --download-media
+// --media-preview WxH` writes next to each image or sticker it downloads
+// (wacli's app.MediaPreviewSuffix).
+const syncPreviewSuffix = ".preview.png"
+
+// readSyncPreview returns the sync-written preview for the media file at
+// path, if there is one no bigger than wtui's own preview size (a larger
+// one would just be slower to transmit; loadImagePNG makes a fitting one).
+func readSyncPreview(path string) (data []byte, w, h int, ok bool) {
+	p := path + syncPreviewSuffix
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil, 0, 0, false
+	}
+	cfg, err := png.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width > previewMaxW || cfg.Height > previewMaxH {
+		return nil, 0, 0, false
+	}
+	// Keep it alongside its original through pruneWacliMedia's mtime check.
+	touchFile(p)
+	return data, cfg.Width, cfg.Height, true
+}
+
 func readThumbCache(path string) (data []byte, w, h int, ok bool) {
 	cp := thumbCachePath(path)
 	if cp == "" {

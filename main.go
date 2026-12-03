@@ -126,11 +126,20 @@ type previewLoadMsg struct{ jid string }
 const previewDelay = 150 * time.Millisecond
 
 type imageLoadedMsg struct {
-	jid   string
-	msgID string
-	png   []byte
-	w, h  int
-	err   error
+	jid      string
+	msgID    string
+	png      []byte
+	w, h     int
+	err      error
+	prefetch bool // started by the background prefetch, not the open chat
+}
+
+// prefetchMsgsMsg carries a not-open chat's latest messages for the
+// background image prefetch (see nextPrefetch).
+type prefetchMsgsMsg struct {
+	jid, ts string
+	msgs    []Message
+	err     error
 }
 
 type imgEntry struct {
@@ -148,15 +157,36 @@ type imgEntry struct {
 // many downloads queue up), so each one backs off and retries.
 const imgMaxFails = 4
 
+// imgErrPermanent reports whether a preview download failure can't be
+// fixed by retrying: the phone re-sent the media but it doesn't decrypt to
+// what the message promised (a corrupt or replaced original). Each retry
+// costs seconds of the phone round-trip and holds an imgDownloadSlots slot
+// the chat's working images are waiting on.
+func imgErrPermanent(err error) bool {
+	return strings.Contains(err.Error(), "hash of media plaintext doesn't match")
+}
+
 // imgRetryDelay is the backoff after the n-th consecutive failure.
 func imgRetryDelay(n int) time.Duration {
 	return time.Duration(n*n) * 20 * time.Second
 }
 
-// imgDownloadSlots caps concurrent media downloads for inline previews.
-// Opening a chat queues one per image; firing them all at once floods
-// wacli sync's IPC queue until phone re-upload requests expire.
-var imgDownloadSlots = make(chan struct{}, 3)
+// imgDownloadSlots caps concurrent media downloads for the open chat's
+// inline previews. Opening a chat queues one per image; firing them all at
+// once floods wacli sync's IPC queue until phone re-upload requests expire.
+// Most downloads are already on disk (wacli answers in ~15ms), so a few in
+// parallel mostly just overlaps process startup.
+var imgDownloadSlots = make(chan struct{}, 6)
+
+// imgPrefetchSlots is the background prefetch's own, smaller pool, so
+// warming other chats never takes a slot the open chat is waiting on.
+var imgPrefetchSlots = make(chan struct{}, 2)
+
+const (
+	prefetchChats = 10 // most recent chats (list order) kept warm
+	prefetchMsgs  = 60 // latest messages scanned per chat
+	prefetchImgs  = 24 // newest previews fetched per chat
+)
 
 type model struct {
 	chats       []Chat
@@ -194,6 +224,20 @@ type model struct {
 	// position or be redone on scroll: the terminal looks the image up by
 	// id wherever its placeholder text is currently drawn.
 	imgPlacementDims map[int][2]int
+	// imgNeeds is every placement the last renderMessages drew placeholder
+	// text for, with its content line. Only the ones near the viewport are
+	// actually transmitted (see queueVisibleImgPlacements): a long group
+	// chat can hold ~100 previews at ~150KB of PNG each, and pushing all of
+	// them through the pty (and dtach) at once stalled the visible ones.
+	imgNeeds []imgPlacementNeed
+
+	// Background image prefetch for not-open chats (see nextPrefetch):
+	// prefetchSeen maps a chat to the LastMessageTS it was last warmed
+	// at, prefetchBusy is set while its message list is being fetched,
+	// and prefetchPending counts its image loads still in flight.
+	prefetchSeen    map[string]string
+	prefetchBusy    bool
+	prefetchPending int
 	// pendingImgEsc accumulates the kitty transmit/create-placement escapes
 	// queued by the current Update cycle (see queueImgPlacements); the
 	// outer Update wrapper flushes it via tea.Raw and clears it.
@@ -350,6 +394,7 @@ func initialModel() model {
 		ready:            false,
 		selectedMsg:      -1,
 		imgCache:         map[string]*imgEntry{},
+		prefetchSeen:     map[string]string{},
 		imgKittyID:       map[string]int{},
 		imgPlacementDims: map[int][2]int{},
 		msgWindow:        msgLimit,
@@ -700,15 +745,33 @@ func dedupRetriedMedia(msgs []Message) []Message {
 }
 
 func loadImage(jid, msgID, mediaType string) tea.Cmd {
+	return loadImageIn(imgDownloadSlots, false, jid, msgID, mediaType)
+}
+
+// loadImageIn is loadImage drawing its download slot from slots; prefetch
+// marks the result as the background prefetch's (see nextPrefetch).
+func loadImageIn(slots chan struct{}, prefetch bool, jid, msgID, mediaType string) tea.Cmd {
 	return func() tea.Msg {
-		imgDownloadSlots <- struct{}{}
+		msg := loadImageNow(slots, jid, msgID, mediaType)
+		msg.prefetch = prefetch
+		return msg
+	}
+}
+
+func loadImageNow(slots chan struct{}, jid, msgID, mediaType string) imageLoadedMsg {
+	{
+		slots <- struct{}{}
 		path, err := be.DownloadMedia(jid, msgID)
-		<-imgDownloadSlots
+		<-slots
 		if err != nil {
 			return imageLoadedMsg{jid: jid, msgID: msgID, err: err}
 		}
-		// Decoding a full-size photo and re-encoding it is the slow part;
-		// reuse the downscaled PNG from an earlier run when there is one.
+		// Decoding a full-size photo and re-encoding it is the slow part:
+		// prefer the preview `wacli sync --media-preview` wrote when it
+		// downloaded the file, then the downscaled PNG from an earlier run.
+		if png, w, h, ok := readSyncPreview(path); ok {
+			return imageLoadedMsg{jid: jid, msgID: msgID, png: png, w: w, h: h}
+		}
 		if png, w, h, ok := readThumbCache(path); ok {
 			return imageLoadedMsg{jid: jid, msgID: msgID, png: png, w: w, h: h}
 		}
@@ -739,6 +802,48 @@ func loadImage(jid, msgID, mediaType string) tea.Cmd {
 		}
 		return imageLoadedMsg{jid: jid, msgID: msgID, png: png, w: w, h: h, err: err}
 	}
+}
+
+// nextPrefetch starts warming the image previews of the most recent
+// not-open chat whose newest message changed since it was last warmed, if
+// the previous chat's prefetch has finished. One chat at a time, on its
+// own download pool (imgPrefetchSlots), so opening a chat later finds its
+// latest images already decoded in imgCache.
+func (m *model) nextPrefetch() tea.Cmd {
+	if !kittySupported() || m.prefetchBusy || m.prefetchPending > 0 {
+		return nil
+	}
+	for i, c := range m.chats {
+		if i >= prefetchChats {
+			break
+		}
+		if c.JID == m.openJID || m.prefetchSeen[c.JID] == c.LastMessageTS {
+			continue
+		}
+		m.prefetchBusy = true
+		jid, ts := c.JID, c.LastMessageTS
+		return func() tea.Msg {
+			msgs, err := be.FetchMessages(jid, prefetchMsgs)
+			return prefetchMsgsMsg{jid: jid, ts: ts, msgs: msgs, err: err}
+		}
+	}
+	return nil
+}
+
+// queuePrefetchImages starts background loads for msgs' newest previews
+// not already cached or in flight.
+func (m *model) queuePrefetchImages(jid string, msgs []Message) tea.Cmd {
+	var cmds []tea.Cmd
+	for i := len(msgs) - 1; i >= 0 && len(cmds) < prefetchImgs; i-- {
+		msg := msgs[i]
+		if !autoPreviewable(msg) || m.imgCache[msg.MsgID] != nil {
+			continue
+		}
+		m.imgCache[msg.MsgID] = &imgEntry{loading: true}
+		cmds = append(cmds, loadImageIn(imgPrefetchSlots, true, jid, msg.MsgID, msg.MediaType))
+	}
+	m.prefetchPending += len(cmds)
+	return tea.Batch(cmds...)
 }
 
 // reactionEmojis are the "e" picker's choices: WhatsApp's own six quick
@@ -1368,7 +1473,10 @@ func (m model) loadSelectedImage() tea.Cmd {
 		return nil
 	}
 	var cmds []tea.Cmd
-	for _, msg := range m.openMsgs {
+	// Newest first: the chat opens scrolled to the bottom, so those are
+	// the previews on screen and should win the download slots.
+	for i := len(m.openMsgs) - 1; i >= 0; i-- {
+		msg := m.openMsgs[i]
 		if !autoPreviewable(msg) {
 			continue
 		}
@@ -1451,7 +1559,8 @@ func (m *model) rebuildContent() {
 	content, lineStart, needs := m.renderMessages(w)
 	m.msgLineStart = lineStart
 	m.viewport.SetContent(content)
-	m.queueImgPlacements(needs)
+	m.imgNeeds = needs
+	m.queueVisibleImgPlacements()
 }
 
 // scrollToSelection adjusts the viewport's scroll offset, if needed, so
@@ -1565,6 +1674,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// id's virtual placement, never moves one — so unlike the image
 	// escapes this replaced, it needs no in-flight gating against
 	// Bubble Tea's async Cmd dispatch.
+	// Scrolling (any key, mouse wheel, selection jump) can bring a
+	// not-yet-transmitted image near the viewport.
+	nm.queueVisibleImgPlacements()
 	if nm.pendingImgEsc != "" {
 		cmd = tea.Batch(cmd, tea.Raw(nm.pendingImgEsc))
 		nm.pendingImgEsc = ""
@@ -1863,7 +1975,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.cursor < 0 {
 			m.cursor = 0
 		}
-		return m, mentionCmd
+		return m, tea.Batch(mentionCmd, m.nextPrefetch())
 
 	case ownMentionIDsMsg:
 		if msg.err != nil {
@@ -2000,16 +2112,40 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.imgCache[msg.msgID] = e
 		}
 		e.loading = false
+		var next tea.Cmd
+		if msg.prefetch {
+			m.prefetchPending = max(m.prefetchPending-1, 0)
+			next = m.nextPrefetch()
+		}
 		if msg.err != nil {
 			e.err = logErr(msg.err)
 			e.fails++
+			if imgErrPermanent(msg.err) {
+				e.fails = imgMaxFails
+			}
 			e.retryAt = time.Now().Add(imgRetryDelay(e.fails))
 		} else {
 			e.png = msg.png
 			e.w, e.h = msg.w, msg.h
 			e.err, e.fails = "", 0
 		}
-		return m, nil
+		// A prefetched image can land after its chat was opened: redraw so
+		// its placeholder rows appear.
+		if msg.jid == m.openJID && msg.png != nil {
+			m.rebuildContent()
+		}
+		return m, next
+
+	case prefetchMsgsMsg:
+		m.prefetchBusy = false
+		if msg.err != nil {
+			// Logged only: background work shouldn't pop an error over
+			// whatever the user is doing. Retried when the chat changes.
+			logErr(msg.err)
+		}
+		m.prefetchSeen[msg.jid] = msg.ts
+		cmd := m.queuePrefetchImages(msg.jid, msg.msgs)
+		return m, tea.Batch(cmd, m.nextPrefetch())
 
 	case chatMarkedReadMsg:
 		if msg.err != nil {
@@ -3487,6 +3623,7 @@ func (m *model) kittyIDFor(msgID string) int {
 // text for (see kittyPlaceholderRow): the virtual placement that text
 // refers to must exist at this id/cols/rows (see queueImgPlacements).
 type imgPlacementNeed struct {
+	line       int // content line of the box's first placeholder row
 	id         int
 	png        []byte
 	cols, rows int
@@ -3501,6 +3638,32 @@ type imgPlacementNeed struct {
 // placeholder text renderMessages already wrote into the viewport's
 // content is what positions the image, and that scrolls like any other
 // text with no help needed here.
+// imgTransmitMargin is how many viewport heights above and below the
+// visible area get their images transmitted ahead of being scrolled to.
+const imgTransmitMargin = 1
+
+// queueVisibleImgPlacements queues placements (see queueImgPlacements) for
+// the m.imgNeeds within imgTransmitMargin screens of the viewport, nearest
+// the bottom of the window first. The rest stay as placeholder text naming
+// an id the terminal doesn't know yet, which draws as blank cells until a
+// later scroll brings it close enough to be sent.
+func (m *model) queueVisibleImgPlacements() {
+	if len(m.imgNeeds) == 0 {
+		return
+	}
+	h := max(m.viewport.Height(), 1)
+	top := m.viewport.YOffset() - imgTransmitMargin*h
+	bot := m.viewport.YOffset() + (1+imgTransmitMargin)*h
+	var near []imgPlacementNeed
+	for i := len(m.imgNeeds) - 1; i >= 0; i-- {
+		n := m.imgNeeds[i]
+		if n.line+n.rows > top && n.line < bot {
+			near = append(near, n)
+		}
+	}
+	m.queueImgPlacements(near)
+}
+
 func (m *model) queueImgPlacements(needs []imgPlacementNeed) {
 	for _, n := range needs {
 		if d, ok := m.imgPlacementDims[n.id]; ok && d == [2]int{n.cols, n.rows} {
@@ -3756,7 +3919,7 @@ func (m *model) renderMessages(width int) (string, []int, []imgPlacementNeed) {
 					// into the text drawn just after the box.
 					cols, rows := fitImage(e.w, e.h, width-2, imageBoxRows-1)
 					id := m.kittyIDFor(msg.MsgID)
-					needs = append(needs, imgPlacementNeed{id: id, png: e.png, cols: cols, rows: rows})
+					needs = append(needs, imgPlacementNeed{line: line, id: id, png: e.png, cols: cols, rows: rows})
 					for r := range rows {
 						writeLine(row(kittyPlaceholderRow(id, r, cols), rcFg, false, rowBg))
 					}
