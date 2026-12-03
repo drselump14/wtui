@@ -298,7 +298,11 @@ type model struct {
 
 	chatSearchOpen bool // true while the "ctrl+/" (ctrl+_) chat-search modal is shown
 	chatSearchSel  int  // selected row within the modal's filtered results
-	search         textinput.Model
+	// chatSearchNormal: the modal is in normal mode — j/k move through the
+	// list and letters don't type. It opens this way; i (or /) starts
+	// typing a filter and esc from typing comes back here.
+	chatSearchNormal bool
+	search           textinput.Model
 
 	msgSearching bool   // true while the open chat's "/" search bar is focused
 	msgQuery     string // live query text; jumps the selection to the nearest match
@@ -452,18 +456,27 @@ func (m model) visibleChats() []Chat {
 }
 
 // matchingChats returns the chats in m.chats whose name contains query
-// (case-insensitively), for the chat-search modal's results list.
+// (case-insensitively), for the chat-search modal's results list: unread
+// chats first, muted ones included, each group keeping wacli's
+// newest-activity-first order.
 func matchingChats(chats []Chat, query string) []Chat {
-	if query == "" {
-		return chats
-	}
 	q := strings.ToLower(query)
 	out := make([]Chat, 0, len(chats))
 	for _, c := range chats {
-		if strings.Contains(strings.ToLower(c.Name), q) {
+		if q == "" || strings.Contains(strings.ToLower(c.Name), q) {
 			out = append(out, c)
 		}
 	}
+	unread := func(c Chat) bool { return c.UnreadCount > 0 || c.Unread }
+	slices.SortStableFunc(out, func(a, b Chat) int {
+		switch ua, ub := unread(a), unread(b); {
+		case ua && !ub:
+			return -1
+		case !ua && ub:
+			return 1
+		}
+		return 0
+	})
 	return out
 }
 
@@ -2286,7 +2299,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case m.composing:
 			m.input, cmd = m.input.Update(msg)
 			m.refreshAutocomplete()
-		case m.chatSearchOpen:
+		case m.chatSearchOpen && !m.chatSearchNormal:
 			m.search, cmd = m.search.Update(msg)
 			m.chatSearchSel = 0
 		case m.msgSearching:
@@ -2529,8 +2542,51 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		if m.chatSearchOpen && m.chatSearchNormal {
+			n := len(matchingChats(m.chats, m.search.Value()))
+			switch appKeys.action("searchnormal", key) {
+			case "up":
+				m.chatSearchSel = max(m.chatSearchSel-1, 0)
+				return m, nil
+			case "down":
+				m.chatSearchSel = max(min(m.chatSearchSel+1, n-1), 0)
+				return m, nil
+			case "top":
+				m.chatSearchSel = 0
+				return m, nil
+			case "bottom":
+				m.chatSearchSel = max(n-1, 0)
+				return m, nil
+			case "filter":
+				m.chatSearchNormal = false
+				return m, m.search.Focus()
+			case "close":
+				m.chatSearchOpen = false
+				m.search.Reset()
+				return m, nil
+			case "open":
+				key = "enter" // same as commit below
+			}
+			// Arrows, ctrl+n/ctrl+p, enter and esc keep their "search"
+			// meaning; any other key is ignored rather than typed.
+			if appKeys.action("search", key) == "" {
+				return m, nil
+			}
+		}
+
 		if m.chatSearchOpen {
-			switch appKeys.action("search", key) {
+			action := appKeys.action("search", key)
+			if action == "close" && key == "esc" && !m.chatSearchNormal {
+				// esc while typing goes back to moving through the
+				// (now filtered) list; esc again closes.
+				m.chatSearchNormal = true
+				m.search.Blur()
+				return m, nil
+			}
+			if key == "enter" && m.chatSearchNormal {
+				action = "commit" // "l" in normal mode, remapped above
+			}
+			switch action {
 			case "close":
 				// ctrl+/ toggles the chat search modal: pressing it again
 				// while it's open closes it, same as esc. The sidebar was
@@ -2809,11 +2865,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.search.Focus()
 		case "searchChats":
 			m.chatSearchOpen = true
+			m.chatSearchNormal = true
 			m.chatSearchSel = 0
 			m.search.Prompt = "/ "
-			m.search.Placeholder = "search chats…"
+			m.search.Placeholder = "i or / to filter…"
 			m.search.Reset()
-			return m, m.search.Focus()
+			m.search.Blur()
+			return m, nil
 		case "open":
 			if m.focusList {
 				vis := m.visibleChats()
@@ -3114,7 +3172,7 @@ func renderHelp(width, height int) string {
 // scrollable list of matching chats, centered like renderHelp. It never
 // touches the real sidebar — picking a result (see "commit" in Update)
 // jumps the real cursor to it and opens it in one step.
-func renderChatSearch(matches []Chat, sel int, searchView string, boxW, width, height int) string {
+func renderChatSearch(matches []Chat, sel int, searchView, hint string, boxW, width, height int) string {
 	var b strings.Builder
 	b.WriteString(lipgloss.NewStyle().Bold(true).Render("search chats"))
 	b.WriteString("\n\n")
@@ -3168,7 +3226,7 @@ func renderChatSearch(matches []Chat, sel int, searchView string, boxW, width, h
 			b.WriteString("\n")
 		}
 	}
-	b.WriteString(lipgloss.NewStyle().Foreground(rcDim).Render("\n↑/↓ ^n/^p: select · enter: open · esc: close"))
+	b.WriteString(lipgloss.NewStyle().Foreground(rcDim).Render("\n" + hint))
 
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -3245,7 +3303,11 @@ func (m model) viewContent() string {
 		if m.chatSearchSel >= len(matches) {
 			m.chatSearchSel = max(len(matches)-1, 0)
 		}
-		return renderChatSearch(matches, m.chatSearchSel, m.search.View(), boxW, m.width, m.height)
+		hint := "↑/↓ ^n/^p: select · enter: open · esc: back to list"
+		if m.chatSearchNormal {
+			hint = "j/k: select · enter/l: open · i or /: filter · esc/q: close"
+		}
+		return renderChatSearch(matches, m.chatSearchSel, m.search.View(), hint, boxW, m.width, m.height)
 	}
 
 	msgPane := lipgloss.NewStyle().
@@ -3398,6 +3460,8 @@ func (m model) modeBadge() string {
 		// still NORMAL, but the send box stays open with its draft
 	case m.composing:
 		label, bg = "INSERT", rcGreen
+	case m.chatSearchOpen && m.chatSearchNormal:
+		// NORMAL: moving through the chat-search list
 	case m.msgSearching || m.chatSearchOpen || m.msgQuery != "":
 		label, bg = "SEARCH", rcYellow
 	}

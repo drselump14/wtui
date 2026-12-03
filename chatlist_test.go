@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+)
 
 // A refresh that reorders the chat list (e.g. after sending, which moves
 // that chat to the top) must keep the cursor on the same chat, not the
@@ -58,5 +62,60 @@ func TestStepUnreadSkipsReadMutedAndOpen(t *testing.T) {
 	m.chats[2].UnreadCount = 2
 	if got := step(); got != "a" {
 		t.Fatalf("alt+a after new message opened %q, want a", got)
+	}
+}
+
+// The chat-search modal lists unread chats first, muted ones included,
+// each group keeping the original (newest-first) order.
+func TestMatchingChatsUnreadFirst(t *testing.T) {
+	chats := []Chat{
+		{JID: "a", Name: "Alpha"},
+		{JID: "b", Name: "Beta", UnreadCount: 2, MutedUntil: -1},
+		{JID: "c", Name: "Gamma"},
+		{JID: "d", Name: "Delta", UnreadCount: 1},
+		{JID: "e", Name: "Echo", Unread: true},
+	}
+	got := ""
+	for _, c := range matchingChats(chats, "") {
+		got += c.JID
+	}
+	if got != "bdeac" {
+		t.Errorf("order = %s, want bdeac", got)
+	}
+	got = ""
+	for _, c := range matchingChats(chats, "a") { // Alpha, Beta, Gamma, Delta
+		got += c.JID
+	}
+	if got != "bdac" {
+		t.Errorf("filtered order = %s, want bdac", got)
+	}
+}
+
+// The modal opens in normal mode: j/k move instead of typing, i starts
+// typing a filter, esc from typing returns to normal, esc again closes.
+func TestChatSearchNormalMode(t *testing.T) {
+	withDefaultKeys(t)
+	m := initialModel()
+	m.chats = []Chat{{JID: "a", Name: "Alpha"}, {JID: "b", Name: "Beta"}, {JID: "c", Name: "Gamma"}}
+	out, _ := m.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl}) // default searchChats key
+	m = out.(model)
+	if !m.chatSearchOpen || !m.chatSearchNormal {
+		t.Fatal("c should open the chat search in normal mode")
+	}
+	m = press(m, "j", "j", "k")
+	if m.chatSearchSel != 1 || m.search.Value() != "" {
+		t.Fatalf("j j k: sel = %d, query %q; want 1, empty", m.chatSearchSel, m.search.Value())
+	}
+	m = press(m, "i", "g", "a")
+	if m.chatSearchNormal || m.search.Value() != "ga" {
+		t.Fatalf("i then typing: normal=%v query=%q", m.chatSearchNormal, m.search.Value())
+	}
+	m = press(m, "esc")
+	if !m.chatSearchOpen || !m.chatSearchNormal || m.search.Value() != "ga" {
+		t.Fatal("esc from typing should keep the filter and return to normal mode")
+	}
+	m = press(m, "esc")
+	if m.chatSearchOpen {
+		t.Fatal("esc in normal mode should close")
 	}
 }

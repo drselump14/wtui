@@ -102,6 +102,16 @@ var defaultBindings = []binding{
 	{"search", "prev", []string{"up", "ctrl+p"}},
 	{"search", "next", []string{"down", "ctrl+n"}},
 
+	// The chat-search modal opens in normal mode: keys move through the
+	// list instead of typing; "filter" switches to typing a name.
+	{"searchnormal", "up", []string{"k"}},
+	{"searchnormal", "down", []string{"j"}},
+	{"searchnormal", "top", []string{"g"}},
+	{"searchnormal", "bottom", []string{"G"}},
+	{"searchnormal", "open", []string{"l"}},
+	{"searchnormal", "filter", []string{"i", "a", "/"}},
+	{"searchnormal", "close", []string{"q"}},
+
 	{"msgsearch", "close", []string{"esc"}},
 	{"msgsearch", "commit", []string{"enter"}},
 	{"msgsearch", "next", []string{"ctrl+n", "down"}},
@@ -233,15 +243,16 @@ func loadKeymap() *keymap {
 
 // modeDocs is the comment written above each mode's table by keymapTOML.
 var modeDocs = map[string]string{
-	"global":     "checked first in every mode, including while composing (ctrl+c always quits too)",
-	"browse":     "the main chat list / message view",
-	"reactors":   "the \"who reacted\" popup (E)",
-	"attach":     "the type-a-path prompt for attaching a file",
-	"compose":    "writing a message",
-	"search":     "the chat-search modal",
-	"msgsearch":  "searching within the open chat (/)",
-	"delconfirm": "the delete-message confirmation",
-	"react":      "the emoji picker for reacting (e)",
+	"global":       "checked first in every mode, including while composing (ctrl+c always quits too)",
+	"browse":       "the main chat list / message view",
+	"reactors":     "the \"who reacted\" popup (E)",
+	"attach":       "the type-a-path prompt for attaching a file",
+	"compose":      "writing a message",
+	"search":       "the chat-search modal",
+	"searchnormal": "the chat-search modal before typing (opens in this mode; esc from typing comes back)",
+	"msgsearch":    "searching within the open chat (/)",
+	"delconfirm":   "the delete-message confirmation",
+	"react":        "the emoji picker for reacting (e)",
 }
 
 // keymapTOML renders k's effective bindings — defaults plus any user
