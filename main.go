@@ -455,10 +455,17 @@ func (m model) visibleChats() []Chat {
 	return m.chats
 }
 
+// chatTime is c's last message time; zero if wacli gave none or it
+// doesn't parse, which sorts it last.
+func chatTime(c Chat) time.Time {
+	t, _ := time.Parse(time.RFC3339, c.LastMessageTS)
+	return t
+}
+
 // matchingChats returns the chats in m.chats whose name contains query
 // (case-insensitively), for the chat-search modal's results list: unread
-// chats first, muted ones included, each group keeping wacli's
-// newest-activity-first order.
+// chats first, muted ones included, each group most recent message first
+// (wacli's own order puts pinned chats on top regardless of age).
 func matchingChats(chats []Chat, query string) []Chat {
 	q := strings.ToLower(query)
 	out := make([]Chat, 0, len(chats))
@@ -475,7 +482,7 @@ func matchingChats(chats []Chat, query string) []Chat {
 		case !ua && ub:
 			return 1
 		}
-		return 0
+		return chatTime(b).Compare(chatTime(a))
 	})
 	return out
 }
@@ -3364,7 +3371,17 @@ func (m model) viewContent() string {
 	// bracket, same as WeeChat's highlight-priority hotlist group;
 	// everything else is plain yellow. Muted chats are excluded.
 	plainHot, highlightHot := hotlist(m.chats, m.mentionedChats)
+	// A filled badge with the number of unread (unmuted) chats leads the
+	// hotlist, styled like the mode badge so the total reads at a glance.
+	var countBadge string
+	if n := unreadChatCount(m.chats); n > 0 {
+		countBadge = lipgloss.NewStyle().Bold(true).Foreground(rcBg).Background(rcYellow).
+			Padding(0, 1).Render(fmt.Sprint(n))
+	}
 	var badgeParts []string
+	if countBadge != "" {
+		badgeParts = append(badgeParts, countBadge)
+	}
 	if plainHot != "" {
 		badgeParts = append(badgeParts, lipgloss.NewStyle().Foreground(rcYellow).Render(plainHot))
 	}
@@ -3373,15 +3390,9 @@ func (m model) viewContent() string {
 	}
 	unreadBadge := strings.Join(badgeParts, "  ")
 	if lipgloss.Width(unreadBadge)+2 > m.width {
-		// Too narrow for the full hotlist: fall back to a bare count, and
-		// drop the badge entirely if even that doesn't fit.
-		if n := unreadChatCount(m.chats); n > 0 {
-			word := "chat"
-			if n != 1 {
-				word = "chats"
-			}
-			unreadBadge = lipgloss.NewStyle().Foreground(rcYellow).Render(fmt.Sprintf("%d unread %s", n, word))
-		}
+		// Too narrow for the full hotlist: keep just the count badge, and
+		// drop that too if even it doesn't fit.
+		unreadBadge = countBadge
 		if lipgloss.Width(unreadBadge)+2 > m.width {
 			unreadBadge = ""
 		}

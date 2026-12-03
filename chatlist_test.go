@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -117,5 +118,25 @@ func TestChatSearchNormalMode(t *testing.T) {
 	m = press(m, "esc")
 	if m.chatSearchOpen {
 		t.Fatal("esc in normal mode should close")
+	}
+}
+
+// Within each group the most recent chat comes first, even when wacli's
+// own order (pinned on top) says otherwise.
+func TestMatchingChatsMostRecentFirst(t *testing.T) {
+	chats := []Chat{
+		{JID: "pinnedOld", Pinned: true, LastMessageTS: "2026-12-01T10:00:00Z"},
+		{JID: "new", LastMessageTS: "2026-12-03T10:00:00Z"},
+		{JID: "mid", LastMessageTS: "2026-12-02T10:00:00Z"},
+		{JID: "unreadOld", UnreadCount: 1, LastMessageTS: "2026-11-01T10:00:00Z"},
+		{JID: "unreadNew", UnreadCount: 1, LastMessageTS: "2026-12-03T09:00:00Z"},
+	}
+	var got []string
+	for _, c := range matchingChats(chats, "") {
+		got = append(got, c.JID)
+	}
+	want := []string{"unreadNew", "unreadOld", "new", "mid", "pinnedOld"}
+	if !slices.Equal(got, want) {
+		t.Errorf("order = %v, want %v", got, want)
 	}
 }
