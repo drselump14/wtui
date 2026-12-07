@@ -161,7 +161,13 @@ const writeLockWait = "5s"
 // send; a short wait still lets a same-process race (e.g. two quick sends
 // issued back to back with no sync daemon running) resolve on its own
 // before falling back to delegation.
-const delegatedLockWait = "500ms"
+const delegatedLockWait = "100ms"
+
+// noPostSendWait disables wacli's default 2s post-send linger. That linger
+// keeps a one-shot connection open for retry receipts, but sends here are
+// delegated to the running `wacli sync --follow`, which stays connected and
+// handles retry receipts itself, so the wait only delays every send by 2s.
+var noPostSendWait = []string{"--post-send-wait", "0"}
 
 // markChatRead marks chatJID as read, sending real read receipts for its
 // synced unread messages (per wacli's own read-receipt privacy setting).
@@ -185,6 +191,7 @@ func (wacliBackend) MarkChatRead(chatJID string) error {
 // but wtui has no separate chat kind to special-case here).
 func (wacliBackend) SendText(chatJID, text, replyTo string, mentions []string) error {
 	args := []string{"send", "text", "--to", chatJID, "--message", text, "--lock-wait", delegatedLockWait, "--allow-self"}
+	args = append(args, noPostSendWait...)
 	if replyTo != "" {
 		args = append(args, "--reply-to", replyTo)
 	}
@@ -207,6 +214,7 @@ func (wacliBackend) SendText(chatJID, text, replyTo string, mentions []string) e
 // a quoted reply to that MsgID.
 func (wacliBackend) SendFile(chatJID, path, caption, replyTo string) error {
 	args := []string{"send", "file", "--to", chatJID, "--file", path, "--lock-wait", delegatedLockWait}
+	args = append(args, noPostSendWait...)
 	if caption != "" {
 		args = append(args, "--caption", caption)
 	}
@@ -228,6 +236,7 @@ func (wacliBackend) SendFile(chatJID, path, caption, replyTo string) error {
 // can't carry one.
 func (wacliBackend) SendSticker(chatJID, path, replyTo string) error {
 	args := []string{"send", "sticker", "--to", chatJID, "--file", path, "--lock-wait", delegatedLockWait}
+	args = append(args, noPostSendWait...)
 	if replyTo != "" {
 		args = append(args, "--reply-to", replyTo)
 	}
@@ -246,6 +255,7 @@ func (wacliBackend) SendSticker(chatJID, path, replyTo string) error {
 // required by wacli for group chats; it's ignored for 1:1 chats.
 func (wacliBackend) SendReact(chatJID, msgID, senderJID, emoji string) error {
 	args := []string{"send", "react", "--to", chatJID, "--id", msgID, "--reaction", emoji, "--lock-wait", delegatedLockWait}
+	args = append(args, noPostSendWait...)
 	if senderJID != "" {
 		args = append(args, "--sender", senderJID)
 	}
